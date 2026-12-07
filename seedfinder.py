@@ -1,0 +1,696 @@
+"""Seed finder for SCP - Containment Breach Ultimate Edition Reborn v2.2 Beta.
+
+A Python port of the layout part of CreateMap() (Source Code\\Map_Core.bb) and of
+Blitz3D's random number generator. It works out where the hand-placed rooms
+(SCP-914, gates, checkpoints, ...) end up for a seed, without running the game.
+
+    python seedfinder.py show SEED
+    python seedfinder.py search --route keycards [--tries 300000] [--workers 12]
+    python seedfinder.py search --to 914 --to gate_a [--tries 200000] [--top 15]
+    python seedfinder.py rooms             (list room names usable with --to/--avoid)
+
+Not modelled: which random filler room goes on the other tiles, items, and the
+rare overlap fix-up (PreventRoomOverlap) that can swap two rooms of the same shape
+in the same zone after placement.
+"""
+import argparse
+import multiprocessing
+import os
+import queue
+import random
+import string
+import struct
+import sys
+import time
+from collections import deque
+
+# ------------------------------------------------------------ Blitz3D runtime
+
+
+def f32(x):
+    """Round to a 32-bit float, like Blitz3D's Float type."""
+    return struct.unpack("<f", struct.pack("<f", x))[0]
+
+
+class BlitzRandom:
+    """bbmath.cpp: Park-Miller minimal standard generator (Schrage's method)."""
+
+    def __init__(self, seed):
+        seed &= 0x7FFFFFFF
+        self.state = seed if seed else 1
+
+    def _rnd(self):
+        s = self.state
+        s = 48271 * (s % 44488) - 3399 * (s // 44488)
+        if s < 0:
+            s += 2147483647
+        self.state = s
+        return (s & 65535) / 65536.0 + 0.5 / 65536.0
+
+    def rand(self, a, b=None):
+        if b is None:
+            a, b = 1, a
+        if b < a:
+            a, b = b, a
+        return int(self._rnd() * (b - a + 1)) + a
+
+
+def to_int32(v):
+    v &= 0xFFFFFFFF
+    return v - 0x100000000 if v & 0x80000000 else v
+
+
+def generate_seed_number(seed):
+    temp, shift = 0, 0
+    for ch in seed:
+        temp ^= (ord(ch) << shift)
+        shift = (shift + 1) % 24
+    return to_int32(temp)
+
+
+def idiv(a, b):
+    """Blitz integer division truncates toward zero."""
+    q = abs(a) // abs(b)
+    return q if (a >= 0) == (b >= 0) else -q
+
+
+# ------------------------------------------------------------ map generator
+
+G = 21                          # MapGridSize
+ROOM1, ROOM2, ROOM2C, ROOM3, ROOM4 = 0, 1, 2, 3, 4
+CHECKPOINT = 255
+ZONES = ("LCZ", "HCZ", "EZ")
+TRANSITION = (int(f32(G * f32(2.0 / 3.0))) + 1, int(f32(G * f32(1.0 / 3.0))) + 1)
+
+
+def get_zone(y):
+    return min(int(f32(f32(f32(G - y) / G) * 3) // 1), 2)
+
+
+# Forced room assignments, in the order CreateMap() makes them.
+FORCED = [
+    (0, ROOM1, "cont1_173", 0.0), (0, ROOM1, "cont1_005", 0.15),
+    (0, ROOM1, "room1_storage", 0.35), (0, ROOM1, "cont1_914", 0.5),
+    (0, ROOM1, "cont1_205", 0.65),
+    (0, ROOM2, "room2_closets", 0.0), (0, ROOM2, "room2_test_lcz", 0.1),
+    (0, ROOM2, "cont2_427_714_860_1025", 0.2), (0, ROOM2, "room2_storage", 0.3),
+    (0, ROOM2, "room2_gw_2", 0.4), (0, ROOM2, "cont2_012", 0.5),
+    (0, ROOM2, "room2_sl", 0.55), (0, ROOM2, "cont2_500_1499", 0.6),
+    (0, ROOM2, "room2_closets_2", 0.675), (0, ROOM2, "cont2_1123", 0.75),
+    (0, ROOM2, "room2_js", 0.85), (0, ROOM2, "room2_elevator", 0.9),
+    (0, ROOM2C, "cont2c_066_1162_arc", 0.0), (0, ROOM2C, "room2c_gw_lcz", 0.5),
+    "LCZ_ROOM3",
+    (0, ROOM4, "room4_ic", 0.3),
+    (1, ROOM1, "cont1_079", 0.15), (1, ROOM1, "cont1_106", 0.3),
+    (1, ROOM1, "cont1_035", 0.45), (1, ROOM1, "cont1_895", 0.7),
+    (1, ROOM2, "room2_nuke", 0.1), (1, ROOM2, "cont2_409", 0.15),
+    (1, ROOM2, "room2_mt", 0.25), (1, ROOM2, "cont2_008", 0.35),
+    (1, ROOM2, "room2_tesla_2_hcz", 0.45), (1, ROOM2, "room2_shaft", 0.5),
+    (1, ROOM2, "cont2_049", 0.6), (1, ROOM2, "room2_test_hcz", 0.7),
+    (1, ROOM2, "room2_servers_hcz", 0.9),
+    (1, ROOM2C, "cont2c_096", 0.5),
+    (1, ROOM3, "cont3_009", 0.2), (1, ROOM3, "cont3_966", 0.8),
+    (1, ROOM4, "room4_gw", 0.3),
+    (2, ROOM1, "gate_b_entrance", 1.0), (2, ROOM1, "gate_a_entrance", 1.0),
+    (2, ROOM1, "room1_cmr", 1.0), (2, ROOM1, "room1_lifts", 0.0),
+    (2, ROOM2, "room2_scientists", 0.1), (2, ROOM2, "room2_cafeteria", 0.2),
+    (2, ROOM2, "room2_6_ez", 0.25), (2, ROOM2, "room2_office_3", 0.3),
+    (2, ROOM2, "room2_servers_ez", 0.4), (2, ROOM2, "room2_office", 0.5),
+    (2, ROOM2, "room2_office_2", 0.55), (2, ROOM2, "cont2_860_1", 0.6),
+    (2, ROOM2, "room2_medibay", 0.7), (2, ROOM2, "room2_scientists_2", 0.8),
+    (2, ROOM2, "room2_ic", 0.9),
+    (2, ROOM2C, "room2c_ec", 0.0), (2, ROOM2C, "room2c_research", 0.0),
+    (2, ROOM3, "room3_2_ez", 0.3), (2, ROOM3, "room3_office", 0.5),
+    (2, ROOM3, "room3_3_ez", 0.7),
+]
+LCZ_ROOM3_ORDERS = {
+    1: [("room3_storage", 0.2), ("cont3_513", 0.5), ("cont3_372", 0.8)],
+    2: [("cont3_372", 0.2), ("cont3_513", 0.5), ("room3_storage", 0.8)],
+    3: [("cont3_372", 0.2), ("room3_storage", 0.5), ("cont3_513", 0.8)],
+}
+ALL_ROOMS = sorted({e[2] for e in FORCED if isinstance(e, tuple)}
+                   | {n for o in LCZ_ROOM3_ORDERS.values() for n, _ in o}
+                   | {"checkpoint_lcz_hcz", "checkpoint_hcz_ez"})
+
+
+class Layout:
+    def __init__(self, seed):
+        self.seed = seed
+        self.grid = [0] * ((G + 1) ** 2)     # PowTwo(MapGridSize + 1)
+        self.rooms = {}                      # name -> (x, y)
+        self.tiles = {}                      # (x, y) -> name or shape glyph
+        self._generate()
+
+    # -- helpers on the flat grid, same indexing as the game (x + y * 21)
+    def g(self, x, y):
+        return self.grid[x + y * G]
+
+    def s(self, x, y, v):
+        self.grid[x + y * G] = v
+
+    def m(self, x, y):
+        return min(self.g(x, y), 1)
+
+    def _generate(self):
+        rng = BlitzRandom(generate_seed_number(self.seed))
+        g, s, m = self.g, self.s, self.m
+
+        x, y = idiv(G, 2), G - 2
+        for i in range(y, G):
+            s(x, i, 1)
+
+        temp = 0
+        while True:
+            x2 = int(G * f32(0.6))
+            width = rng.rand(x2, int(G * f32(0.85)))
+            if x > x2:
+                width = -width
+            elif x > int(G * f32(0.4)):
+                x = x - idiv(width, 2)
+            if x + width > G - 3:
+                width = G - 3 - x
+            elif x + width < 2:
+                width = -x + 2
+            x = min(x, x + width)
+            width = abs(width)
+            for i in range(x, x + width + 1):
+                s(min(i, G), y, 1)
+
+            height = rng.rand(3, 4)
+            if y - height < 1:
+                height = y - 1
+            y_hallways = rng.rand(4, 5)
+            if get_zone(y - height) != get_zone(y - height + 1):
+                height -= 1
+
+            for i in range(1, y_hallways + 1):
+                x2 = max(2, min(G - 2, rng.rand(x, x + width - 1)))
+                while g(x2, y - 1) or g(x2 - 1, y - 1) or g(x2 + 1, y - 1):
+                    x2 += 1
+                if x2 < x + width:
+                    if i == 1:
+                        temp_h = height
+                        x2 = x if rng.rand(2) == 1 else x + width
+                    else:
+                        temp_h = rng.rand(height)
+                    for y2 in range(y - temp_h, y + 1):
+                        s(x2, y2, CHECKPOINT if get_zone(y2) != get_zone(y2 + 1) else 1)
+                    if temp_h == height:
+                        temp = x2
+            x = temp
+            y = y - height
+            if y < 2:
+                break
+
+        amount = [[0] * 4 for _ in range(6)]
+        for y in range(1, G):
+            zone = get_zone(y)
+            for x in range(1, G):
+                if g(x, y) > 0:
+                    t = m(x + 1, y) + m(x - 1, y) + m(x, y + 1) + m(x, y - 1)
+                    if g(x, y) != CHECKPOINT:
+                        s(x, y, t)
+                    v = g(x, y)
+                    if v == 1:
+                        amount[ROOM1][zone] += 1
+                    elif v == 2:
+                        if m(x + 1, y) + m(x - 1, y) == 2 or m(x, y + 1) + m(x, y - 1) == 2:
+                            amount[ROOM2][zone] += 1
+                        else:
+                            amount[ROOM2C][zone] += 1
+                    elif v == 3:
+                        amount[ROOM3][zone] += 1
+                    elif v == 4:
+                        amount[ROOM4][zone] += 1
+
+        # force more ROOM1
+        for i in range(3):
+            temp = 5 - amount[ROOM1][i]
+            if temp <= 0:
+                continue
+            y_min = 1 if i == 2 else TRANSITION[i]
+            y_max = G - 2 if i == 0 else TRANSITION[i - 1] - 1
+            done = False
+            for y in range(y_min, y_max + 1):
+                for x in range(1, G - 1):
+                    if g(x, y) == 0 and m(x + 1, y) + m(x - 1, y) + m(x, y + 1) + m(x, y - 1) == 1:
+                        if g(x + 1, y):
+                            x2, y2 = x + 1, y
+                        elif g(x - 1, y):
+                            x2, y2 = x - 1, y
+                        elif g(x, y + 1):
+                            x2, y2 = x, y + 1
+                        else:
+                            x2, y2 = x, y - 1
+                        placed = False
+                        v = g(x2, y2)
+                        if 1 < v < 4 and (y < y_max or y2 < y or i == 0):
+                            if v == 2:
+                                if m(x2 + 1, y2) + m(x2 - 1, y2) == 2 or m(x2, y2 + 1) + m(x2, y2 - 1) == 2:
+                                    amount[ROOM2][i] -= 1
+                                    amount[ROOM3][i] += 1
+                                    placed = True
+                            elif v == 3:
+                                amount[ROOM3][i] -= 1
+                                amount[ROOM4][i] += 1
+                                placed = True
+                            if placed:
+                                s(x2, y2, v + 1)
+                                s(x, y, 1)
+                                amount[ROOM1][i] += 1
+                                temp -= 1
+                    if temp == 0:
+                        done = True
+                        break
+                if done:
+                    break
+
+        # force more ROOM4 and ROOM2C
+        for i in range(3):
+            y_min = 2 if i == 2 else TRANSITION[i]
+            y_max = G - 2 if i == 0 else TRANSITION[i - 1] - 2
+            x_min, x_max = 1, G - 2
+
+            if amount[ROOM4][i] < 2:
+                temp = 0
+                for y in range(y_min, y_max + 1):
+                    for x in range(x_min, x_max + 1):
+                        if g(x, y) == 3:
+                            if not (g(x + 1, y) or g(x + 1, y + 1) or g(x + 1, y - 1) or g(x + 2, y) or x == x_max):
+                                s(x + 1, y, 1); temp = 1
+                            elif not (g(x - 1, y) or g(x - 1, y + 1) or g(x - 1, y - 1) or g(x - 2, y) or x == x_min):
+                                s(x - 1, y, 1); temp = 1
+                            elif not (g(x, y + 1) or g(x + 1, y + 1) or g(x - 1, y + 1) or g(x, y + 2) or (i == 0 and y == y_max)):
+                                s(x, y + 1, 1); temp = 1
+                            elif not (g(x, y - 1) or g(x + 1, y - 1) or g(x - 1, y - 1) or g(x, y - 2) or (i < 2 and y == y_min)):
+                                s(x, y - 1, 1); temp = 1
+                            if temp == 1:
+                                s(x, y, 4)
+                                amount[ROOM4][i] += 1
+                                amount[ROOM3][i] -= 1
+                                amount[ROOM1][i] += 1
+                        if temp == 1:
+                            break
+                    if temp == 1:
+                        break
+
+            if amount[ROOM2C][i] < 2:
+                temp = 0
+                for y in range(y_max, y_min - 1, -1):
+                    for x in range(x_min, x_max + 1):
+                        if g(x, y) == 1:
+                            if g(x - 1, y) > 0:
+                                if g(x + 1, y - 1) + g(x + 1, y + 1) + g(x + 2, y) == 0 and x < x_max:
+                                    if g(x + 1, y - 2) + g(x + 2, y - 1) == 0 and (y > y_min or i == 2):
+                                        s(x, y, 2); s(x + 1, y, 2); s(x + 1, y - 1, 1); temp = 1
+                                    elif g(x + 1, y + 2) + g(x + 2, y + 1) == 0 and (y < y_max or i > 0):
+                                        s(x, y, 2); s(x + 1, y, 2); s(x + 1, y + 1, 1); temp = 1
+                            elif g(x + 1, y) > 0:
+                                if g(x - 1, y - 1) + g(x - 1, y + 1) + g(x - 2, y) == 0 and x > x_min:
+                                    if g(x - 1, y - 2) + g(x - 2, y - 1) == 0 and (y > y_min or i == 2):
+                                        s(x, y, 2); s(x - 1, y, 2); s(x - 1, y - 1, 1); temp = 1
+                                    elif g(x - 1, y + 2) + g(x - 2, y + 1) == 0 and (y < y_max or i > 0):
+                                        s(x, y, 2); s(x - 1, y, 2); s(x - 1, y + 1, 1); temp = 1
+                            elif g(x, y - 1) > 0:
+                                if g(x - 1, y + 1) + g(x + 1, y + 1) + g(x, y + 2) == 0 and (y < y_max or i > 0):
+                                    if g(x - 2, y + 1) + g(x - 1, y + 2) == 0 and x > x_min:
+                                        s(x, y, 2); s(x, y + 1, 2); s(x - 1, y + 1, 1); temp = 1
+                                    elif g(x + 2, y + 1) + g(x + 1, y + 2) == 0 and x < x_max:
+                                        s(x, y, 2); s(x, y + 1, 2); s(x + 1, y + 1, 1); temp = 1
+                            elif g(x, y + 1) > 0:
+                                if g(x - 1, y - 1) + g(x + 1, y - 1) + g(x, y - 2) == 0 and (y > y_min or i == 2):
+                                    if g(x - 2, y - 1) + g(x - 1, y - 2) == 0 and x > x_min:
+                                        s(x, y, 2); s(x, y - 1, 2); s(x - 1, y - 1, 1); temp = 1
+                                    elif g(x + 2, y - 1) + g(x + 1, y - 2) == 0 and x < x_max:
+                                        s(x, y, 2); s(x, y - 1, 2); s(x + 1, y - 1, 1); temp = 1
+                            if temp == 1:
+                                amount[ROOM2C][i] += 1
+                                amount[ROOM2][i] += 1
+                        if temp == 1:
+                            break
+                    if temp == 1:
+                        break
+
+        max_rooms = max(sum(amount[t][:3]) for t in range(5))
+        map_room = [[""] * (max_rooms + 1) for _ in range(6)]
+
+        def set_room(zone, rtype, name, weight):
+            min_pos = sum(amount[rtype][z] for z in range(zone))
+            max_pos = min_pos + amount[rtype][zone] - 1
+            if max_pos < min_pos:
+                return
+            weight = f32(max(0.0, min(1.0, f32(weight))))
+            pos = min_pos + int(f32(weight * (max_pos - min_pos)) // 1)
+            if map_room[rtype][pos] == "":
+                map_room[rtype][pos] = name
+                return
+            for off in range(1, max(max_pos - pos, pos - min_pos) + 1):
+                if pos + off <= max_pos and map_room[rtype][pos + off] == "":
+                    map_room[rtype][pos + off] = name
+                    return
+                if pos - off >= min_pos and map_room[rtype][pos - off] == "":
+                    map_room[rtype][pos - off] = name
+                    return
+
+        for entry in FORCED:
+            if entry == "LCZ_ROOM3":
+                for name, w in LCZ_ROOM3_ORDERS[rng.rand(3)]:
+                    set_room(0, ROOM3, name, w)
+            else:
+                set_room(*entry)
+
+        # walk the grid in the game's order and hand out the assigned rooms
+        counter = [0] * 5
+        glyph = {ROOM1: "1", ROOM2: "2", ROOM2C: "c", ROOM3: "3", ROOM4: "4"}
+        for y in range(G - 1, 0, -1):
+            for x in range(1, G - 1):
+                v = g(x, y)
+                if v == CHECKPOINT:
+                    name = "checkpoint_lcz_hcz" if y > G // 2 else "checkpoint_hcz_ez"
+                elif v > 0:
+                    t = m(x + 1, y) + m(x - 1, y) + m(x, y + 1) + m(x, y - 1)
+                    if t == 2 and not ((g(x - 1, y) and g(x + 1, y)) or (g(x, y - 1) and g(x, y + 1))):
+                        shape = ROOM2C
+                    else:
+                        shape = {1: ROOM1, 2: ROOM2, 3: ROOM3, 4: ROOM4}.get(t)
+                    if shape is None:
+                        continue
+                    name = ""
+                    if counter[shape] < max_rooms:
+                        name = map_room[shape][counter[shape]]
+                    counter[shape] += 1
+                    name = name or glyph[shape]
+                else:
+                    continue
+                self.tiles[(x, y)] = name
+                if len(name) > 1:
+                    self.rooms.setdefault(name, (x, y))
+
+    # -- analysis
+    def distances(self, start):
+        dist = {start: 0}
+        q = deque([start])
+        while q:
+            x, y = q.popleft()
+            for n in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):
+                if n in self.tiles and n not in dist:
+                    dist[n] = dist[(x, y)] + 1
+                    q.append(n)
+        return dist
+
+    def find(self, query):
+        """Room position by full name or by a unique fragment ('914', 'gate_a')."""
+        if query in self.rooms:
+            return self.rooms[query]
+        hits = [n for n in self.rooms if query in n]
+        return self.rooms[hits[0]] if len(hits) == 1 else None
+
+    def render(self, highlight=()):
+        marks = {}
+        for q in highlight:
+            p = self.find(q)
+            if p:
+                marks[p] = q
+        lines = []
+        for y in range(G):                   # same orientation as the in-game debug map
+            row = []
+            for x in range(G - 1, -1, -1):   # the game draws x mirrored
+                name = self.tiles.get((x, y))
+                if name is None:
+                    row.append(" .")
+                elif (x, y) == self.rooms.get("cont1_173"):
+                    row.append(" S")
+                elif (x, y) in marks:
+                    row.append(" *")
+                elif name.startswith("checkpoint"):
+                    row.append(" =")
+                elif name.startswith("gate_"):
+                    row.append(" G")
+                elif len(name) > 1:
+                    row.append(" #")
+                else:
+                    row.append(" " + name)
+            zone = ZONES[get_zone(y)] if 0 < y < G else ""
+            lines.append("".join(row) + "   " + zone)
+        return "\n".join(lines)
+
+
+# ------------------------------------------------------------ CLI
+
+
+def report(lay, targets):
+    start = lay.rooms.get("cont1_173")
+    dist = lay.distances(start)
+    print(f'Seed "{lay.seed}"   (S = start / 173, * = your targets, G = gate, '
+          f'= checkpoint, # other named room, 1/2/c/3/4 = filler room shapes)\n')
+    print(lay.render(targets))
+    print("\nRooms one step = one room tile, counted from the 173 chamber:")
+    for name in sorted(lay.rooms, key=lambda n: dist.get(lay.rooms[n], 999)):
+        x, y = lay.rooms[name]
+        tag = " <-" if any(t in name for t in targets) else ""
+        print(f"  {dist.get((x, y), '?'):>3}  {name:<26} {ZONES[get_zone(y)]}{tag}")
+
+
+def score(lay, targets, avoid):
+    start = lay.rooms.get("cont1_173")
+    if start is None:
+        return None
+    dist = lay.distances(start)
+    total = 0
+    for t in targets:
+        p = lay.find(t)
+        if p is None or p not in dist:
+            return None
+        total += dist[p]
+    for a in avoid:
+        p = lay.find(a)
+        if p is not None and p in dist:
+            total -= dist[p] / 4          # small reward for being far away
+    return total
+
+
+# Each step lists the rooms that satisfy it; the closest one is used.
+ROUTES = {
+    "keycards": [
+        ("Level 0 keycard (janitor closet)", ["room2_closets"]),
+        ("Level 1 keycard", ["room2_js"]),
+        ("Level 2 keycard", ["room2_test_lcz", "room4_ic"]),
+        ("SCP-914", ["cont1_914"]),
+        ("SCP-1499", ["cont2_500_1499"]),
+        ("Pocket dimension sinkhole (SCP-513 room)", ["cont3_513"]),
+        ("SCP-008", ["cont2_008"]),
+        ("SCP-268 (Command Meeting Room)", ["room1_cmr"]),
+        ("Gate", ["gate_a_entrance", "gate_b_entrance"]),
+    ],
+}
+
+
+def walk_route(lay, steps):
+    """Visit the steps in order from the 173 chamber. Returns (total, legs) or None."""
+    pos = lay.rooms.get("cont1_173")
+    if pos is None:
+        return None
+    total, legs = 0, []
+    for label, options in steps:
+        dist = lay.distances(pos)
+        best = None
+        for name in options:
+            p = lay.rooms.get(name)
+            if p is not None and p in dist and (best is None or dist[p] < best[0]):
+                best = (dist[p], name, p)
+        if best is None:
+            return None
+        total += best[0]
+        legs.append((label, best[1], best[0], best[2]))
+        pos = best[2]
+    return total, legs
+
+
+def print_route(lay, steps):
+    res = walk_route(lay, steps)
+    if res is None:
+        print("Route not possible on this seed.")
+        return
+    total, legs = res
+    print(f'Route for seed "{lay.seed}"  (rooms walked through, from the 173 chamber):')
+    for label, name, d, (x, y) in legs:
+        print(f"  +{d:<3} {label:<42} {name:<18} {ZONES[get_zone(y)]}")
+    print(f"  = {total} rooms total")
+
+
+def random_seed(rng):
+    n = rng.randint(4, 8)
+    return "".join(rng.choice(string.ascii_letters + string.digits) for _ in range(n))
+
+
+def search_batch(job):
+    """Runs in a worker process: try `count` random seeds, return the best ones."""
+    route, to, avoid, numeric, count, top, rng_seed = job
+    rng = random.Random(rng_seed)
+    best = []
+    for _ in range(count):
+        seed = str(rng.randint(0, 2_000_000_000)) if numeric else random_seed(rng)
+        lay = Layout(seed)
+        if route:
+            res = walk_route(lay, ROUTES[route])
+            sc = res[0] if res else None
+        else:
+            sc = score(lay, to, avoid)
+        if sc is not None:
+            best.append((sc, seed))
+            if len(best) > top * 4:
+                best = sorted(best)[:top]
+    return count, sorted(best)[:top]
+
+
+def progress_bar(done, total, start, found):
+    width = 30
+    frac = done / total if total else 1.0
+    filled = int(width * frac)
+    elapsed = time.time() - start
+    rate = done / elapsed if elapsed > 0 else 0.0
+    eta = (total - done) / rate if rate > 0 else 0.0
+    best = f"best {found}" if found is not None else "best -"
+    sys.stderr.write(f"\r  [{'#' * filled}{'.' * (width - filled)}] {frac * 100:5.1f}%  "
+                     f"{done:,}/{total:,}  {rate:,.0f} seeds/s  ETA {int(eta) // 60}:{int(eta) % 60:02d}  {best}   ")
+    sys.stderr.flush()
+
+
+def worker_loop(job_q, result_q):
+    """A worker process: take batches from the shared job queue until told to stop."""
+    try:
+        while True:
+            job = job_q.get()
+            if job is None:
+                break
+            result_q.put(search_batch(job))
+    except KeyboardInterrupt:
+        pass
+
+
+def iter_results_inline(jobs):
+    for job in jobs:
+        yield search_batch(job)
+
+
+def iter_results_workers(jobs, procs, result_q):
+    """Yield results as they arrive. Only one queue is waited on, never the processes
+    themselves, so there is no limit on the number of workers (unlike Python's Pool,
+    which tops out at ~61 on Windows)."""
+    received = 0
+    while received < len(jobs):
+        try:
+            res = result_q.get(timeout=0.5)     # short timeout keeps Ctrl+C responsive
+        except queue.Empty:
+            if not any(p.is_alive() for p in procs):
+                raise RuntimeError("all worker processes stopped unexpectedly")
+            continue
+        received += 1
+        yield res
+
+
+def run_search(args):
+    workers = max(1, args.workers)
+    batch = 500                                  # seeds per job: small enough for a smooth bar
+    jobs, left = [], args.tries
+    while left > 0:
+        n = min(batch, left)
+        jobs.append((args.route, args.to, args.avoid, args.numeric, n, args.top,
+                     random.getrandbits(64)))
+        left -= n
+    workers = min(workers, len(jobs)) or 1      # no point starting idle workers
+
+    print(f"Testing {args.tries:,} seeds on {workers} worker(s)...", file=sys.stderr)
+    best, done, start = [], 0, time.time()
+    procs = []
+    if workers == 1:
+        results = iter_results_inline(jobs)
+    else:
+        job_q, result_q = multiprocessing.Queue(), multiprocessing.Queue()
+        for job in jobs:
+            job_q.put(job)
+        for _ in range(workers):
+            job_q.put(None)                     # one stop signal per worker
+        for _ in range(workers):
+            p = multiprocessing.Process(target=worker_loop, args=(job_q, result_q), daemon=True)
+            p.start()
+            procs.append(p)
+        results = iter_results_workers(jobs, procs, result_q)
+
+    progress_bar(0, args.tries, start, None)
+    try:
+        for count, found in results:
+            done += count
+            best = sorted(best + found)[:args.top]
+            progress_bar(done, args.tries, start, best[0][0] if best else None)
+    except KeyboardInterrupt:
+        sys.stderr.write("\n  Stopped early, showing the best so far.\n")
+        for p in procs:
+            p.terminate()
+    finally:
+        for p in procs:
+            p.join(timeout=5)
+    sys.stderr.write(f"\n  Done in {time.time() - start:.0f}s\n\n")
+    return best
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p_show = sub.add_parser("show", help="print the layout of one seed")
+    p_show.add_argument("seed")
+    p_show.add_argument("--to", action="append", default=[], help="room to highlight")
+    p_show.add_argument("--route", choices=sorted(ROUTES), help="also print this route")
+    p_search = sub.add_parser("search", help="try many seeds, keep the best")
+    p_search.add_argument("--to", action="append", default=[],
+                          help="room that should be close to the start (repeatable)")
+    p_search.add_argument("--route", choices=sorted(ROUTES),
+                          help="minimise the rooms walked for this route instead")
+    p_search.add_argument("--avoid", action="append", default=[],
+                          help="room that should be far from the start (repeatable)")
+    p_search.add_argument("--tries", type=int, default=100000)
+    p_search.add_argument("--top", type=int, default=10)
+    p_search.add_argument("--numeric", action="store_true", help="only try number seeds")
+    p_search.add_argument("--workers", type=int, default=os.cpu_count() or 1,
+                          help="processes to run at once (default: all CPU cores)")
+    sub.add_parser("rooms", help="list named rooms")
+    args = ap.parse_args()
+
+    if args.cmd == "rooms":
+        print("\n".join(ALL_ROOMS))
+    elif args.cmd == "show":
+        lay = Layout(args.seed)
+        if args.route:
+            hl = [o for _, opts in ROUTES[args.route] for o in opts]
+            res = walk_route(lay, ROUTES[args.route])
+            if res:
+                hl = [name for _, name, _, _ in res[1]]
+            report(lay, hl)
+            print()
+            print_route(lay, ROUTES[args.route])
+        else:
+            report(lay, args.to)
+    else:
+        if not args.route and not args.to:
+            ap.error("search needs --route or at least one --to")
+        best = run_search(args)
+        if args.route:
+            print(f'Best seeds for route "{args.route}" (fewest rooms walked):')
+            for sc, seed in best:
+                print(f"  {seed:<12} {sc} rooms")
+            if best:
+                print(f'\nSee the route with:  python seedfinder.py show "{best[0][1]}" --route {args.route}')
+            return
+        print(f"Best seeds for: close to {', '.join(args.to)}"
+              + (f"; far from {', '.join(args.avoid)}" if args.avoid else ""))
+        for sc, seed in best:
+            lay = Layout(seed)
+            dist = lay.distances(lay.rooms["cont1_173"])
+            parts = [f"{t}={dist[lay.find(t)]}" for t in args.to]
+            parts += [f"{a}={dist.get(lay.find(a), '?')}" for a in args.avoid]
+            print(f"  {seed:<12} " + "  ".join(parts))
+        print(f'\nLook at one with:  python seedfinder.py show "{best[0][1]}"' if best else "No seeds matched.")
+
+
+if __name__ == "__main__":
+    main()
