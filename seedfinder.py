@@ -523,13 +523,44 @@ def random_seed(rng):
     return "".join(rng.choice(string.ascii_letters + string.digits) for _ in range(n))
 
 
+# Short, easy words for --words seeds (all lowercase, so there is no case to remember).
+WORDS = """
+ant ape axe bag bat bean bear bee bell big bird blob blue boat bone boot box bread
+brick bug bun bus cake cat chef chip clam cloud clown coin cold cook cool corn cow crab
+crow cup cute dark deer desk dino dog doll door dot duck dust egg elf eye fan fast fat
+fig fire fish flag fox frog fun fuzzy gem ghost goat gold goose gum hair ham hat hero
+hill hog honey hot ice jam jar jelly key king kite lamp leaf lemon lime lion log loud
+mad mango map milk mint mole moon moss mouse mud mug nacho night ninja nose nut oak owl
+pan panda pea pear pen pig pink pizza plum pond pop pug queen rain rat red rice robot
+rock roof rope rose ruby salt sand sea seal shark sheep shoe silly sky slime slow snail
+snow soap sock soup spoon star sun taco tea tiger toad toast toe tomato tooth toy tree
+tuna van wall wet whale wig wind wolf worm yak yeti zebra zoo
+""".split()
+
+
+def word_seed(rng):
+    """Two or three short words, sometimes with a 2-digit number, at most 15 characters."""
+    while True:
+        parts = [rng.choice(WORDS) for _ in range(rng.choice((2, 2, 3)))]
+        if rng.random() < 0.25:
+            parts.append(str(rng.randint(10, 99)))
+        seed = "".join(parts)
+        if len(seed) <= 15:                       # the game's seed box holds 15 characters
+            return seed
+
+
 def search_batch(job):
     """Runs in a worker process: try `count` random seeds, return the best ones."""
-    route, to, avoid, numeric, count, top, rng_seed = job
+    route, to, avoid, style, count, top, rng_seed = job
     rng = random.Random(rng_seed)
     best = []
     for _ in range(count):
-        seed = str(rng.randint(0, 2_000_000_000)) if numeric else random_seed(rng)
+        if style == "numeric":
+            seed = str(rng.randint(0, 2_000_000_000))
+        elif style == "words":
+            seed = word_seed(rng)
+        else:
+            seed = random_seed(rng)
         lay = Layout(seed)
         if route:
             res = walk_route(lay, ROUTES[route])
@@ -595,7 +626,8 @@ def run_search(args):
     jobs, left = [], args.tries
     while left > 0:
         n = min(batch, left)
-        jobs.append((args.route, args.to, args.avoid, args.numeric, n, args.top,
+        style = "words" if args.words else ("numeric" if args.numeric else "random")
+        jobs.append((args.route, args.to, args.avoid, style, n, args.top,
                      random.getrandbits(64)))
         left -= n
     workers = min(workers, len(jobs)) or 1      # no point starting idle workers
@@ -651,6 +683,8 @@ def main():
     p_search.add_argument("--tries", type=int, default=100000)
     p_search.add_argument("--top", type=int, default=10)
     p_search.add_argument("--numeric", action="store_true", help="only try number seeds")
+    p_search.add_argument("--words", action="store_true",
+                          help="only try easy-to-remember word seeds like 'bigfrogpizza'")
     p_search.add_argument("--workers", type=int, default=os.cpu_count() or 1,
                           help="processes to run at once (default: all CPU cores)")
     sub.add_parser("rooms", help="list named rooms")
