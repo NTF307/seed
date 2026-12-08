@@ -5,7 +5,9 @@ Blitz3D's random number generator. It works out where the hand-placed rooms
 (SCP-914, gates, checkpoints, ...) end up for a seed, without running the game.
 
     python seedfinder.py show SEED
-    python seedfinder.py search --route keycards [--tries 300000] [--workers 12]
+    python seedfinder.py search --route silverkey [--tries 300000] [--workers 12]
+    python seedfinder.py search --route myroute.txt      (your own route file)
+    python seedfinder.py routes            (list the route files in routes/)
     python seedfinder.py search --to 914 --to gate_a [--tries 200000] [--top 15]
     python seedfinder.py rooms             (list room names usable with --to/--avoid)
 
@@ -493,44 +495,80 @@ def score(lay, targets, avoid):
     return total
 
 
-# Each step lists the rooms that satisfy it; the closest one is used.
-# Steps marked TESLA want a tesla gate nearby (see tesla_chance).
+# Routes live in text files (routes/*.txt). Each step lists the rooms that satisfy it;
+# the closest one is used. Steps marked TESLA want a tesla gate nearby (see tesla_chance).
 TESLA = "tesla"
 # Steps marked TELEPORT cost no walking: you are moved there (e.g. leaving the pocket
 # dimension through its exit room puts you in room2_shaft, Event_Scripts_Core.bb).
 TELEPORT = "teleport"
-ROUTES = {
-    "keycards": [
-        ("Level 0 keycard (janitor closet)", ["room2_closets"]),
-        ("Level 1 keycard", ["room2_js"]),
-        ("Level 2 keycard", ["room2_test_lcz", "room4_ic"], TESLA),
-        ("SCP-914", ["cont1_914"], TESLA),
-        ("SCP-1499", ["cont2_500_1499"]),
-        ("Pocket dimension sinkhole (SCP-513 room)", ["cont3_513"]),
-        ("SCP-008", ["cont2_008"]),
-        ("Electrical center", ["room2c_ec"]),
-        ("SCP-268 (Command Meeting Room)", ["room1_cmr"]),
-        ("Gate A", ["gate_a_entrance"]),
-    ],
-    "silverkey": [
-        ("White (silver) key", ["white_key"]),
-        ("Info center", ["room4_ic"]),
-        ("SCP-914", ["cont1_914"], TESLA),
-        ("SCP-1499", ["cont2_500_1499"]),
-        ("Pocket dimension sinkhole (SCP-513 room)", ["cont3_513"]),
-        ("Pocket dimension exit -> elevator room", ["room2_shaft"], TELEPORT),
-        ("SCP-008", ["cont2_008"]),
-        ("Electrical center", ["room2c_ec"]),
-        ("SCP-268 (Command Meeting Room)", ["room1_cmr"]),
-        ("Gate A", ["gate_a_entrance"]),
-    ],
-}
+ROUTES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "routes")
+ROUTE_ROOMS = set(ALL_ROOMS) | {"white_key"}
 
-# Rooms a route must never walk through (seeds where that is impossible are skipped).
-ROUTE_NEVER = {
-    "keycards": ["room3_storage"],               # SCP-939's storage area
-    "silverkey": ["room3_storage"],
-}
+
+class RouteError(Exception):
+    pass
+
+
+def resolve_room(word, where):
+    """Full room name, or a fragment that matches exactly one room ('914' -> cont1_914)."""
+    if word in ROUTE_ROOMS:
+        return word
+    hits = sorted(n for n in ROUTE_ROOMS if word in n)
+    if len(hits) == 1:
+        return hits[0]
+    if hits:
+        raise RouteError(f"{where}: '{word}' could be {', '.join(hits)}. Write the full name.")
+    raise RouteError(f"{where}: no room called '{word}'. "
+                     f"Run 'python seedfinder.py rooms' to see the names.")
+
+
+def load_route_file(path):
+    """Read a route file. Returns (name, steps, never).
+
+        # notes start with #
+        never = room3_storage              rooms the route must never walk through
+        SCP-914 = 914 tesla                Label = room [room ...] [tesla] [teleport]
+    """
+    steps, never = [], []
+    with open(path, encoding="utf-8-sig") as f:
+        for num, raw in enumerate(f, 1):
+            line = raw.split("#", 1)[0].strip()
+            if not line:
+                continue
+            where = f"{os.path.basename(path)} line {num}"
+            if "=" not in line:
+                raise RouteError(f"{where}: expected 'Label = room', got '{line}'")
+            label, rest = (s.strip() for s in line.split("=", 1))
+            words = rest.replace(",", " ").split()
+            if label.lower() == "never":
+                never += [resolve_room(w, where) for w in words]
+                continue
+            flags = [w.strip("[]()").lower() for w in words
+                     if w.strip("[]()").lower() in (TESLA, TELEPORT)]
+            rooms = [resolve_room(w, where) for w in words
+                     if w.strip("[]()").lower() not in (TESLA, TELEPORT)]
+            if not rooms:
+                raise RouteError(f"{where}: step '{label}' has no room")
+            steps.append((label or rooms[0], rooms, *flags))
+    if not steps:
+        raise RouteError(f"{os.path.basename(path)}: no steps in the file")
+    name = os.path.splitext(os.path.basename(path))[0]
+    return name, steps, never
+
+
+def route_names():
+    if not os.path.isdir(ROUTES_DIR):
+        return []
+    return sorted(os.path.splitext(f)[0] for f in os.listdir(ROUTES_DIR) if f.endswith(".txt"))
+
+
+def find_route(arg):
+    """--route takes a file path or the name of a file in routes/ ('silverkey')."""
+    for path in (arg, os.path.join(ROUTES_DIR, arg), os.path.join(ROUTES_DIR, arg + ".txt")):
+        if os.path.isfile(path):
+            return load_route_file(path)
+    raise RouteError(f"no route '{arg}'. Routes in routes/: {', '.join(route_names()) or 'none'}"
+                     f" (or give the path to your own route file)")
 
 # Random straight hallways in LCZ: room2_tesla_lcz has commonness 60 of 320 (rooms.ini).
 # Which filler goes where can't be predicted, so each one counts as an independent 60/320.
@@ -704,7 +742,7 @@ def search_batch(job):
             seed = random_seed(rng)
         lay = Layout(seed)
         if route:
-            res = walk_route(lay, ROUTES[route], ROUTE_NEVER.get(route, ()))
+            res = walk_route(lay, route[1], route[2])
             sc = route_score(res) if res else None
             if sc is not None and res[2] is not None and res[2][0] < min_tesla:
                 sc = None
@@ -822,12 +860,14 @@ def main():
     p_show = sub.add_parser("show", help="print the layout of one seed")
     p_show.add_argument("seed")
     p_show.add_argument("--to", action="append", default=[], help="room to highlight")
-    p_show.add_argument("--route", choices=sorted(ROUTES), help="also print this route")
+    p_show.add_argument("--route", metavar="ROUTE",
+                        help="also print this route: a name from routes/ or a route file")
     p_search = sub.add_parser("search", help="try many seeds, keep the best")
     p_search.add_argument("--to", action="append", default=[],
                           help="room that should be close to the start (repeatable)")
-    p_search.add_argument("--route", choices=sorted(ROUTES),
-                          help="minimise the rooms walked for this route instead")
+    p_search.add_argument("--route", metavar="ROUTE",
+                          help="minimise the rooms walked for this route instead: "
+                               "a name from routes/ or the path to your own route file")
     p_search.add_argument("--avoid", action="append", default=[],
                           help="room that should be far from the start (repeatable)")
     p_search.add_argument("--tries", type=int, default=100000)
@@ -841,24 +881,42 @@ def main():
     p_search.add_argument("--workers", type=int, default=os.cpu_count() or 1,
                           help="processes to run at once (default: all CPU cores)")
     sub.add_parser("rooms", help="list named rooms")
+    sub.add_parser("routes", help="list the route files in routes/")
     args = ap.parse_args()
 
+    route = None
+    route_arg = getattr(args, "route", None)
+    if route_arg:
+        try:
+            route = find_route(args.route)
+        except (RouteError, OSError) as e:
+            ap.exit(2, f"Route error: {e}\n")
+        args.route = route                       # workers get the steps, not a name
+
     if args.cmd == "rooms":
-        print("\n".join(ALL_ROOMS))
+        print("\n".join(ALL_ROOMS + ["white_key   (whichever room has the White Key this seed)"]))
+    elif args.cmd == "routes":
+        for name in route_names():
+            try:
+                _, steps, never = load_route_file(os.path.join(ROUTES_DIR, name + ".txt"))
+                print(f"  {name:<16} {len(steps)} steps: " + " > ".join(s[0] for s in steps))
+            except RouteError as e:
+                print(f"  {name:<16} BROKEN: {e}")
+        print(f"\nRoute files are in {ROUTES_DIR}. Copy one to make your own.")
     elif args.cmd == "show":
         lay = Layout(args.seed)
-        if args.route:
-            hl = [o for step in ROUTES[args.route] for o in step[1]]
-            never = ROUTE_NEVER.get(args.route, ())
-            res = walk_route(lay, ROUTES[args.route], never)
+        if route:
+            _, steps, never = route
+            hl = [o for step in steps for o in step[1]]
+            res = walk_route(lay, steps, never)
             if res:
                 hl = [leg[1] for leg in res[1]]
                 lay.path_marks = {t for t in res[4] if t is not None}
-                lay.tesla_marks = {t for step, leg in zip(ROUTES[args.route], res[1])
+                lay.tesla_marks = {t for step, leg in zip(steps, res[1])
                                    if TESLA in step[2:] for t in tesla_tiles(lay, leg[3])}
             report(lay, hl)
             print()
-            print_route(lay, ROUTES[args.route], never)
+            print_route(lay, steps, never)
             if never:
                 print(f"  Never enters: {', '.join(never)}")
         else:
@@ -867,14 +925,15 @@ def main():
         if not args.route and not args.to:
             ap.error("search needs --route or at least one --to")
         best = run_search(args)
-        if args.route:
-            print(f'Best seeds for route "{args.route}" (fewest rooms walked, then fewest backtracks, then best tesla odds):')
-            has_tesla = any(TESLA in s[2:] for s in ROUTES[args.route])
+        if route:
+            name, steps, _ = route
+            print(f'Best seeds for route "{name}" (fewest rooms walked, then fewest backtracks, then best tesla odds):')
+            has_tesla = any(TESLA in s[2:] for s in steps)
             for (rooms, back, neg_tesla), seed in best:
                 tesla = f"   tesla chance {-neg_tesla * 100:3.0f}%" if has_tesla else ""
                 print(f"  {seed:<16} {rooms} rooms   {back} backtrack(s){tesla}")
             if best:
-                print(f'\nSee the route with:  python seedfinder.py show "{best[0][1]}" --route {args.route}')
+                print(f'\nSee the route with:  python seedfinder.py show "{best[0][1]}" --route "{route_arg}"')
             return
         print(f"Best seeds for: close to {', '.join(args.to)}"
               + (f"; far from {', '.join(args.avoid)}" if args.avoid else ""))

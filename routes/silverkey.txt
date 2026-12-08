@@ -1,0 +1,29 @@
+# Silver key route: grab the White Key, skip the keycards, use 106 to reach HCZ.
+#
+# HOW TO WRITE A ROUTE (copy this file, rename it, edit it):
+#   - One step per line, in the order you do them, starting from the 173 chamber:
+#         Label = room
+#   - The label is just the text shown in the output, call it whatever you like.
+#   - Room names come from:  python seedfinder.py rooms
+#     A piece of a name is fine if it matches only one room (914 -> cont1_914).
+#   - Several rooms on one line = "whichever of these is closest".
+#   - Add  tesla     after the room if you want a tesla gate near that step.
+#   - Add  teleport  if you are moved there instead of walking (costs 0 rooms).
+#   - never = room ...   rooms the route may never walk through.
+#   - Anything after # is a note and is ignored.
+#
+# Use it:   python seedfinder.py search --route silverkey --words
+#           python seedfinder.py search --route C:\path\to\myroute.txt
+
+never = room3_storage                       # SCP-939's storage area
+
+White (silver) key              = white_key
+Info center                     = room4_ic
+SCP-914                         = cont1_914 tesla
+SCP-1499                        = cont2_500_1499
+Pocket dimension sinkhole (513) = cont3_513
+Pocket exit -> elevator room    = room2_shaft teleport
+SCP-008                         = cont2_008
+Electrical center               = room2c_ec
+SCP-268 (Command Meeting Room)  = room1_cmr
+Gate A                          = gate_a_entrance

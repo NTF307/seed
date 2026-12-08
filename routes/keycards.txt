@@ -1,0 +1,14 @@
+# Keycard route: collect the keycards one by one. See silverkey.txt for how to write a route.
+
+never = room3_storage                       # SCP-939's storage area
+
+Level 0 keycard (janitor closet) = room2_closets
+Level 1 keycard                  = room2_js
+Level 2 keycard                  = room2_test_lcz, room4_ic tesla
+SCP-914                          = cont1_914 tesla
+SCP-1499                         = cont2_500_1499
+Pocket dimension sinkhole (513)  = cont3_513
+SCP-008                          = cont2_008
+Electrical center                = room2c_ec
+SCP-268 (Command Meeting Room)   = room1_cmr
+Gate A                           = gate_a_entrance
