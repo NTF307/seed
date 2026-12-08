@@ -422,6 +422,8 @@ class Layout:
                     row.append(" S")
                 elif (x, y) in marks:
                     row.append(" *")
+                elif (x, y) in getattr(self, "tesla_marks", ()):
+                    row.append(" t")
                 elif name.startswith("checkpoint"):
                     row.append(" =")
                 elif name.startswith("gate_"):
@@ -442,7 +444,8 @@ def report(lay, targets):
     start = lay.rooms.get("cont1_173")
     dist = lay.distances(start)
     print(f'Seed "{lay.seed}"   (S = start / 173, * = your targets, G = gate, '
-          f'= checkpoint, # other named room, 1/2/c/3/4 = filler room shapes)\n')
+          f'= checkpoint, # other named room, t = hallway that may be a tesla, '
+          f'1/2/c/3/4 = filler room shapes)\n')
     print(lay.render(targets))
     print("\nRooms one step = one room tile, counted from the 173 chamber:")
     for name in sorted(lay.rooms, key=lambda n: dist.get(lay.rooms[n], 999)):
@@ -470,28 +473,62 @@ def score(lay, targets, avoid):
 
 
 # Each step lists the rooms that satisfy it; the closest one is used.
+# Steps marked TESLA want a tesla gate nearby (see tesla_chance).
+TESLA = "tesla"
 ROUTES = {
     "keycards": [
         ("Level 0 keycard (janitor closet)", ["room2_closets"]),
         ("Level 1 keycard", ["room2_js"]),
-        ("Level 2 keycard", ["room2_test_lcz", "room4_ic"]),
-        ("SCP-914", ["cont1_914"]),
+        ("Level 2 keycard", ["room2_test_lcz", "room4_ic"], TESLA),
+        ("SCP-914", ["cont1_914"], TESLA),
         ("SCP-1499", ["cont2_500_1499"]),
         ("Pocket dimension sinkhole (SCP-513 room)", ["cont3_513"]),
         ("SCP-008", ["cont2_008"]),
+        ("Electrical center", ["room2c_ec"]),
         ("SCP-268 (Command Meeting Room)", ["room1_cmr"]),
-        ("Gate", ["gate_a_entrance", "gate_b_entrance"]),
+        ("Gate A", ["gate_a_entrance"]),
     ],
 }
 
+# Random straight hallways in LCZ: room2_tesla_lcz has commonness 60 of 320 (rooms.ini).
+# Which filler goes where can't be predicted, so each one counts as an independent 60/320.
+TESLA_P = 60 / 320
+TESLA_RADIUS = 2               # "near" = within this many rooms
+
+
+def tesla_tiles(lay, pos):
+    """Random LCZ straight-hallway tiles within TESLA_RADIUS rooms of pos."""
+    dist = lay.distances(pos)
+    return {p for p, d in dist.items()
+            if d <= TESLA_RADIUS and lay.tiles[p] == "2" and get_zone(p[1]) == 0}
+
+
+def tesla_chance(lay, positions):
+    """Chance that every position has at least one tesla gate near it (inclusion-exclusion)."""
+    sets = [tesla_tiles(lay, p) for p in positions]
+    q = 1 - TESLA_P
+    total = 0.0
+    n = len(sets)
+    for mask in range(1 << n):                   # P(all) = sum over subsets of (-1)^k q^|union|
+        union = set()
+        bits = 0
+        for i in range(n):
+            if mask >> i & 1:
+                union |= sets[i]
+                bits += 1
+        total += (-1) ** bits * q ** len(union)
+    return total, [len(s) for s in sets]
+
 
 def walk_route(lay, steps):
-    """Visit the steps in order from the 173 chamber. Returns (total, legs) or None."""
+    """Visit the steps in order from the 173 chamber.
+    Returns (total, legs, tesla) or None; tesla = (chance, hallway counts) or None."""
     pos = lay.rooms.get("cont1_173")
     if pos is None:
         return None
-    total, legs = 0, []
-    for label, options in steps:
+    total, legs, tesla_at = 0, [], []
+    for step in steps:
+        label, options = step[0], step[1]
         dist = lay.distances(pos)
         best = None
         for name in options:
@@ -502,8 +539,17 @@ def walk_route(lay, steps):
             return None
         total += best[0]
         legs.append((label, best[1], best[0], best[2]))
+        if TESLA in step[2:]:
+            tesla_at.append(best[2])
         pos = best[2]
-    return total, legs
+    tesla = tesla_chance(lay, tesla_at) if tesla_at else None
+    return total, legs, tesla
+
+
+def route_score(res):
+    """Sort key: fewest rooms first, then best tesla chance."""
+    total, _, tesla = res
+    return (total, -round(tesla[0], 4) if tesla else 0.0)
 
 
 def print_route(lay, steps):
@@ -511,11 +557,18 @@ def print_route(lay, steps):
     if res is None:
         print("Route not possible on this seed.")
         return
-    total, legs = res
+    total, legs, tesla = res
     print(f'Route for seed "{lay.seed}"  (rooms walked through, from the 173 chamber):')
-    for label, name, d, (x, y) in legs:
-        print(f"  +{d:<3} {label:<42} {name:<18} {ZONES[get_zone(y)]}")
+    for step, (label, name, d, (x, y)) in zip(steps, legs):
+        extra = ""
+        if TESLA in step[2:]:
+            n = len(tesla_tiles(lay, (x, y)))
+            extra = f"  ({n} random hallway(s) within {TESLA_RADIUS} rooms that could be a tesla)"
+        print(f"  +{d:<3} {label:<42} {name:<18} {ZONES[get_zone(y)]}{extra}")
     print(f"  = {total} rooms total")
+    if tesla:
+        print(f"  Chance of a tesla gate near every marked step: {tesla[0] * 100:.0f}%"
+              f"  (each random LCZ hallway is a tesla {TESLA_P * 100:.0f}% of the time)")
 
 
 def random_seed(rng):
@@ -551,9 +604,10 @@ def word_seed(rng):
 
 def search_batch(job):
     """Runs in a worker process: try `count` random seeds, return the best ones."""
-    route, to, avoid, style, count, top, rng_seed = job
+    route, to, avoid, style, count, top, rng_seed, min_tesla = job
     rng = random.Random(rng_seed)
     best = []
+    seen = set()
     for _ in range(count):
         if style == "numeric":
             seed = str(rng.randint(0, 2_000_000_000))
@@ -564,10 +618,13 @@ def search_batch(job):
         lay = Layout(seed)
         if route:
             res = walk_route(lay, ROUTES[route])
-            sc = res[0] if res else None
+            sc = route_score(res) if res else None
+            if sc is not None and res[2] is not None and res[2][0] < min_tesla:
+                sc = None
         else:
             sc = score(lay, to, avoid)
-        if sc is not None:
+        if sc is not None and seed not in seen:
+            seen.add(seed)
             best.append((sc, seed))
             if len(best) > top * 4:
                 best = sorted(best)[:top]
@@ -581,6 +638,8 @@ def progress_bar(done, total, start, found):
     elapsed = time.time() - start
     rate = done / elapsed if elapsed > 0 else 0.0
     eta = (total - done) / rate if rate > 0 else 0.0
+    if isinstance(found, tuple):                 # route score: (rooms, -tesla chance)
+        found = f"{found[0]} rooms" + (f", tesla {-found[1] * 100:.0f}%" if found[1] else "")
     best = f"best {found}" if found is not None else "best -"
     sys.stderr.write(f"\r  [{'#' * filled}{'.' * (width - filled)}] {frac * 100:5.1f}%  "
                      f"{done:,}/{total:,}  {rate:,.0f} seeds/s  ETA {int(eta) // 60}:{int(eta) % 60:02d}  {best}   ")
@@ -628,7 +687,7 @@ def run_search(args):
         n = min(batch, left)
         style = "words" if args.words else ("numeric" if args.numeric else "random")
         jobs.append((args.route, args.to, args.avoid, style, n, args.top,
-                     random.getrandbits(64)))
+                     random.getrandbits(64), args.min_tesla / 100))
         left -= n
     workers = min(workers, len(jobs)) or 1      # no point starting idle workers
 
@@ -653,7 +712,10 @@ def run_search(args):
     try:
         for count, found in results:
             done += count
-            best = sorted(best + found)[:args.top]
+            merged = {}                         # different workers can hit the same seed
+            for sc, seed in best + found:
+                merged.setdefault(seed, sc)
+            best = sorted((sc, seed) for seed, sc in merged.items())[:args.top]
             progress_bar(done, args.tries, start, best[0][0] if best else None)
     except KeyboardInterrupt:
         sys.stderr.write("\n  Stopped early, showing the best so far.\n")
@@ -683,6 +745,9 @@ def main():
     p_search.add_argument("--tries", type=int, default=100000)
     p_search.add_argument("--top", type=int, default=10)
     p_search.add_argument("--numeric", action="store_true", help="only try number seeds")
+    p_search.add_argument("--min-tesla", type=float, default=0, metavar="PERCENT",
+                          help="only keep seeds with at least this %% chance of tesla gates "
+                               "near the route's tesla steps, e.g. --min-tesla 50")
     p_search.add_argument("--words", action="store_true",
                           help="only try easy-to-remember word seeds like 'bigfrogpizza'")
     p_search.add_argument("--workers", type=int, default=os.cpu_count() or 1,
@@ -699,6 +764,8 @@ def main():
             res = walk_route(lay, ROUTES[args.route])
             if res:
                 hl = [name for _, name, _, _ in res[1]]
+                lay.tesla_marks = {t for step, leg in zip(ROUTES[args.route], res[1])
+                                   if TESLA in step[2:] for t in tesla_tiles(lay, leg[3])}
             report(lay, hl)
             print()
             print_route(lay, ROUTES[args.route])
@@ -709,9 +776,11 @@ def main():
             ap.error("search needs --route or at least one --to")
         best = run_search(args)
         if args.route:
-            print(f'Best seeds for route "{args.route}" (fewest rooms walked):')
-            for sc, seed in best:
-                print(f"  {seed:<12} {sc} rooms")
+            print(f'Best seeds for route "{args.route}" (fewest rooms walked, then best tesla odds):')
+            has_tesla = any(TESLA in s[2:] for s in ROUTES[args.route])
+            for (rooms, neg_tesla), seed in best:
+                tesla = f"   tesla chance {-neg_tesla * 100:3.0f}%" if has_tesla else ""
+                print(f"  {seed:<16} {rooms} rooms{tesla}")
             if best:
                 print(f'\nSee the route with:  python seedfinder.py show "{best[0][1]}" --route {args.route}')
             return
