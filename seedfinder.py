@@ -760,7 +760,7 @@ def main():
     elif args.cmd == "show":
         lay = Layout(args.seed)
         if args.route:
-            hl = [o for _, opts in ROUTES[args.route] for o in opts]
+            hl = [o for step in ROUTES[args.route] for o in step[1]]
             res = walk_route(lay, ROUTES[args.route])
             if res:
                 hl = [name for _, name, _, _ in res[1]]
