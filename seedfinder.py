@@ -403,13 +403,14 @@ class Layout:
                     self.rooms.setdefault(name, (x, y))
 
     # -- analysis
-    def distances(self, start):
+    def distances(self, start, blocked=frozenset()):
+        """Rooms walked from start to every reachable tile, never entering `blocked` tiles."""
         dist = {start: 0}
         q = deque([start])
         while q:
             x, y = q.popleft()
             for n in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):
-                if n in self.tiles and n not in dist:
+                if n in self.tiles and n not in dist and n not in blocked:
                     dist[n] = dist[(x, y)] + 1
                     q.append(n)
         return dist
@@ -521,6 +522,12 @@ ROUTES = {
     ],
 }
 
+# Rooms a route must never walk through (seeds where that is impossible are skipped).
+ROUTE_NEVER = {
+    "keycards": ["room3_storage"],               # SCP-939's storage area
+    "silverkey": ["room3_storage"],
+}
+
 # Random straight hallways in LCZ: room2_tesla_lcz has commonness 60 of 320 (rooms.ini).
 # Which filler goes where can't be predicted, so each one counts as an independent 60/320.
 TESLA_P = 60 / 320
@@ -551,16 +558,17 @@ def tesla_chance(lay, positions):
     return total, [len(s) for s in sets]
 
 
-def walk_route(lay, steps):
-    """Visit the steps in order from the 173 chamber.
+def walk_route(lay, steps, never=()):
+    """Visit the steps in order from the 173 chamber, never entering the `never` rooms.
     Returns (total, legs, tesla) or None; tesla = (chance, hallway counts) or None."""
     pos = lay.rooms.get("cont1_173")
     if pos is None:
         return None
+    blocked = frozenset(lay.rooms[n] for n in never if n in lay.rooms)
     total, legs, tesla_at = 0, [], []
     for step in steps:
         label, options = step[0], step[1]
-        dist = lay.distances(pos)
+        dist = lay.distances(pos, blocked)
         best = None
         for name in options:
             p = lay.rooms.get(name)
@@ -585,10 +593,11 @@ def route_score(res):
     return (total, -round(tesla[0], 4) if tesla else 0.0)
 
 
-def print_route(lay, steps):
-    res = walk_route(lay, steps)
+def print_route(lay, steps, never=()):
+    res = walk_route(lay, steps, never)
     if res is None:
-        print("Route not possible on this seed.")
+        print("Route not possible on this seed"
+              + (f" without entering {', '.join(never)}." if never else "."))
         return
     total, legs, tesla = res
     print(f'Route for seed "{lay.seed}"  (rooms walked through, from the 173 chamber):')
@@ -652,7 +661,7 @@ def search_batch(job):
             seed = random_seed(rng)
         lay = Layout(seed)
         if route:
-            res = walk_route(lay, ROUTES[route])
+            res = walk_route(lay, ROUTES[route], ROUTE_NEVER.get(route, ()))
             sc = route_score(res) if res else None
             if sc is not None and res[2] is not None and res[2][0] < min_tesla:
                 sc = None
@@ -796,14 +805,17 @@ def main():
         lay = Layout(args.seed)
         if args.route:
             hl = [o for step in ROUTES[args.route] for o in step[1]]
-            res = walk_route(lay, ROUTES[args.route])
+            never = ROUTE_NEVER.get(args.route, ())
+            res = walk_route(lay, ROUTES[args.route], never)
             if res:
                 hl = [name for _, name, _, _ in res[1]]
                 lay.tesla_marks = {t for step, leg in zip(ROUTES[args.route], res[1])
                                    if TESLA in step[2:] for t in tesla_tiles(lay, leg[3])}
             report(lay, hl)
             print()
-            print_route(lay, ROUTES[args.route])
+            print_route(lay, ROUTES[args.route], never)
+            if never:
+                print(f"  Never enters: {', '.join(never)}")
         else:
             report(lay, args.to)
     else:
