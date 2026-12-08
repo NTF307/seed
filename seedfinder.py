@@ -491,6 +491,9 @@ def score(lay, targets, avoid):
 # Each step lists the rooms that satisfy it; the closest one is used.
 # Steps marked TESLA want a tesla gate nearby (see tesla_chance).
 TESLA = "tesla"
+# Steps marked TELEPORT cost no walking: you are moved there (e.g. leaving the pocket
+# dimension through its exit room puts you in room2_shaft, Event_Scripts_Core.bb).
+TELEPORT = "teleport"
 ROUTES = {
     "keycards": [
         ("Level 0 keycard (janitor closet)", ["room2_closets"]),
@@ -510,6 +513,7 @@ ROUTES = {
         ("SCP-914", ["cont1_914"], TESLA),
         ("SCP-1499", ["cont2_500_1499"]),
         ("Pocket dimension sinkhole (SCP-513 room)", ["cont3_513"]),
+        ("Pocket dimension exit -> elevator room", ["room2_shaft"], TELEPORT),
         ("SCP-008", ["cont2_008"]),
         ("Electrical center", ["room2c_ec"]),
         ("SCP-268 (Command Meeting Room)", ["room1_cmr"]),
@@ -564,6 +568,8 @@ def walk_route(lay, steps):
                 best = (dist[p], name, p)
         if best is None:
             return None
+        if TELEPORT in step[2:]:
+            best = (0, best[1], best[2])         # moved there, nothing walked
         total += best[0]
         legs.append((label, best[1], best[0], best[2]))
         if TESLA in step[2:]:
