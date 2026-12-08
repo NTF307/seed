@@ -128,6 +128,10 @@ LCZ_ROOM3_ORDERS = {
     2: [("cont3_372", 0.2), ("cont3_513", 0.5), ("room3_storage", 0.8)],
     3: [("cont3_372", 0.2), ("room3_storage", 0.5), ("cont3_513", 0.8)],
 }
+# KEY2_SPAWNRATE -> room holding the White Key
+WHITE_KEY_ROOMS = {1: "cont1_173", 2: "room2_gw_2", 3: "room2_closets",
+                   4: "cont2c_066_1162_arc", 5: "room2_storage", 6: "cont2_1123"}
+
 ALL_ROOMS = sorted({e[2] for e in FORCED if isinstance(e, tuple)}
                    | {n for o in LCZ_ROOM3_ORDERS.values() for n, _ in o}
                    | {"checkpoint_lcz_hcz", "checkpoint_hcz_ez"})
@@ -140,6 +144,18 @@ class Layout:
         self.rooms = {}                      # name -> (x, y)
         self.tiles = {}                      # (x, y) -> name or shape glyph
         self._generate()
+        self._place_white_key()
+
+    def _place_white_key(self):
+        """Loading_Core.bb reseeds, then: I_005\\ChanceToSpawn = Rand(3), KEY2_SPAWNRATE = Rand(6).
+        KEY2_SPAWNRATE picks the one room that gets the White Key (Map_Rooms_Core.bb)."""
+        rng = BlitzRandom(generate_seed_number(self.seed))
+        rng.rand(3)
+        self.key2 = rng.rand(6)
+        room = WHITE_KEY_ROOMS[self.key2]
+        self.white_key_room = room
+        if room in self.rooms:
+            self.rooms["white_key"] = self.rooms[room]
 
     # -- helpers on the flat grid, same indexing as the game (x + y * 21)
     def g(self, x, y):
@@ -488,6 +504,17 @@ ROUTES = {
         ("SCP-268 (Command Meeting Room)", ["room1_cmr"]),
         ("Gate A", ["gate_a_entrance"]),
     ],
+    "silverkey": [
+        ("White (silver) key", ["white_key"]),
+        ("Info center", ["room4_ic"]),
+        ("SCP-914", ["cont1_914"], TESLA),
+        ("SCP-1499", ["cont2_500_1499"]),
+        ("Pocket dimension sinkhole (SCP-513 room)", ["cont3_513"]),
+        ("SCP-008", ["cont2_008"]),
+        ("Electrical center", ["room2c_ec"]),
+        ("SCP-268 (Command Meeting Room)", ["room1_cmr"]),
+        ("Gate A", ["gate_a_entrance"]),
+    ],
 }
 
 # Random straight hallways in LCZ: room2_tesla_lcz has commonness 60 of 320 (rooms.ini).
@@ -564,6 +591,8 @@ def print_route(lay, steps):
         if TESLA in step[2:]:
             n = len(tesla_tiles(lay, (x, y)))
             extra = f"  ({n} random hallway(s) within {TESLA_RADIUS} rooms that could be a tesla)"
+        if name == "white_key":
+            name = lay.white_key_room
         print(f"  +{d:<3} {label:<42} {name:<18} {ZONES[get_zone(y)]}{extra}")
     print(f"  = {total} rooms total")
     if tesla:

@@ -8,6 +8,7 @@ packages needed.
 python3 seedfinder.py search --route keycards --tries 5000000      # uses every core
 python3 seedfinder.py search --route keycards --workers 64          # choose the core count
 python3 seedfinder.py search --route keycards --words              # easy word seeds like 'bigfrogpizza'
+python3 seedfinder.py search --route silverkey --words            # white key + info center + 914 route
 python3 seedfinder.py show "SEED" --route keycards                  # map + route for one seed
 python3 seedfinder.py rooms                                         # room names for --to
 ```
