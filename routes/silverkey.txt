@@ -16,6 +16,10 @@
 #           python seedfinder.py search --route C:\path\to\myroute.txt
 
 never = room3_storage                       # SCP-939's storage area
+never = cont2_049                           # SCP-049's chamber
+never = cont3_966                           # SCP-966's chamber
+never = room2_servers_hcz, room2_servers_ez # server rooms (HCZ and EZ)
+# SCP-682 has no room to avoid: it is only at the Gate B ending, and this route uses Gate A.
 
 White (silver) key              = white_key
 Info center                     = room4_ic
