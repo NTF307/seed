@@ -1,4 +1,4 @@
-﻿"""Seed finder for SCP - Containment Breach Ultimate Edition Reborn v2.2 Beta.
+"""Seed finder for SCP - Containment Breach Ultimate Edition Reborn v2.2 Beta.
 
 A Python port of the layout part of CreateMap() (Source Code\\Map_Core.bb) and of
 Blitz3D's random number generator. It works out where the hand-placed rooms
