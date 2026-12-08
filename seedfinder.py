@@ -1,4 +1,4 @@
-"""Seed finder for SCP - Containment Breach Ultimate Edition Reborn v2.2 Beta.
+﻿"""Seed finder for SCP - Containment Breach Ultimate Edition Reborn v2.2 Beta.
 
 A Python port of the layout part of CreateMap() (Source Code\\Map_Core.bb) and of
 Blitz3D's random number generator. It works out where the hand-placed rooms
@@ -22,6 +22,7 @@ import string
 import struct
 import sys
 import time
+import heapq
 from collections import deque
 
 # ------------------------------------------------------------ Blitz3D runtime
@@ -441,6 +442,8 @@ class Layout:
                     row.append(" *")
                 elif (x, y) in getattr(self, "tesla_marks", ()):
                     row.append(" t")
+                elif (x, y) in getattr(self, "path_marks", ()):
+                    row.append(" o")
                 elif name.startswith("checkpoint"):
                     row.append(" =")
                 elif name.startswith("gate_"):
@@ -461,7 +464,8 @@ def report(lay, targets):
     start = lay.rooms.get("cont1_173")
     dist = lay.distances(start)
     print(f'Seed "{lay.seed}"   (S = start / 173, * = your targets, G = gate, '
-          f'= checkpoint, # other named room, t = hallway that may be a tesla, '
+          f'= checkpoint, # other named room, o = room on your path, '
+          f't = hallway that may be a tesla, '
           f'1/2/c/3/4 = filler room shapes)\n')
     print(lay.render(targets))
     print("\nRooms one step = one room tile, counted from the 173 chamber:")
@@ -558,39 +562,77 @@ def tesla_chance(lay, positions):
     return total, [len(s) for s in sets]
 
 
+def leg_paths(lay, start, blocked, visited):
+    """Dijkstra from start where each room entered costs (1 room, +1 backtrack if already
+    visited). Among the shortest paths it prefers the one that backtracks least.
+    Returns {tile: (rooms, backtracks)} and a parent map to rebuild the path."""
+    best = {start: (0, 0)}
+    parent = {start: None}
+    heap = [(0, 0, start)]
+    while heap:
+        d, b, (x, y) = heapq.heappop(heap)
+        if (d, b) != best[(x, y)]:
+            continue
+        for n in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):
+            if n not in lay.tiles or n in blocked:
+                continue
+            cost = (d + 1, b + (n in visited))
+            if n not in best or cost < best[n]:
+                best[n] = cost
+                parent[n] = (x, y)
+                heapq.heappush(heap, (cost[0], cost[1], n))
+    return best, parent
+
+
 def walk_route(lay, steps, never=()):
     """Visit the steps in order from the 173 chamber, never entering the `never` rooms.
-    Returns (total, legs, tesla) or None; tesla = (chance, hallway counts) or None."""
+    Returns (total, legs, tesla, backtrack, path) or None.
+    legs: (label, room, rooms walked, position, backtracks); tesla: (chance, counts) or None;
+    backtrack: times you walk back into a room you already went through."""
     pos = lay.rooms.get("cont1_173")
     if pos is None:
         return None
     blocked = frozenset(lay.rooms[n] for n in never if n in lay.rooms)
-    total, legs, tesla_at = 0, [], []
+    visited = {pos}
+    path = [pos]
+    total, backtrack, legs, tesla_at = 0, 0, [], []
     for step in steps:
         label, options = step[0], step[1]
-        dist = lay.distances(pos, blocked)
+        cost, parent = leg_paths(lay, pos, blocked, visited)
         best = None
         for name in options:
             p = lay.rooms.get(name)
-            if p is not None and p in dist and (best is None or dist[p] < best[0]):
-                best = (dist[p], name, p)
+            if p is not None and p in cost and (best is None or cost[p] < best[0]):
+                best = (cost[p], name, p)
         if best is None:
             return None
+        (d, b), name, p = best
         if TELEPORT in step[2:]:
-            best = (0, best[1], best[2])         # moved there, nothing walked
-        total += best[0]
-        legs.append((label, best[1], best[0], best[2]))
+            d, b = 0, 0                          # moved there, nothing walked
+            path.append(None)                    # break in the walked path
+            path.append(p)
+        else:
+            leg, t = [], p
+            while t != pos:
+                leg.append(t)
+                t = parent[t]
+            path.extend(reversed(leg))
+        visited.add(p)
+        visited.update(t for t in path if t is not None)
+        total += d
+        backtrack += b
+        legs.append((label, name, d, p, b))
         if TESLA in step[2:]:
-            tesla_at.append(best[2])
-        pos = best[2]
+            tesla_at.append(p)
+        pos = p
     tesla = tesla_chance(lay, tesla_at) if tesla_at else None
-    return total, legs, tesla
+    return total, legs, tesla, backtrack, path
 
 
 def route_score(res):
-    """Sort key: fewest rooms first, then best tesla chance."""
-    total, _, tesla = res
-    return (total, -round(tesla[0], 4) if tesla else 0.0)
+    """Sort key: fewest rooms walked, then fewest backtracks, then best tesla chance."""
+    total, _, tesla, backtrack, _ = res
+    return (total, backtrack, -round(tesla[0], 4) if tesla else 0.0)
 
 
 def print_route(lay, steps, never=()):
@@ -599,17 +641,18 @@ def print_route(lay, steps, never=()):
         print("Route not possible on this seed"
               + (f" without entering {', '.join(never)}." if never else "."))
         return
-    total, legs, tesla = res
+    total, legs, tesla, backtrack, _ = res
     print(f'Route for seed "{lay.seed}"  (rooms walked through, from the 173 chamber):')
-    for step, (label, name, d, (x, y)) in zip(steps, legs):
-        extra = ""
+    for step, (label, name, d, (x, y), b) in zip(steps, legs):
+        extra = f"  (backtrack {b})" if b else ""
         if TESLA in step[2:]:
             n = len(tesla_tiles(lay, (x, y)))
-            extra = f"  ({n} random hallway(s) within {TESLA_RADIUS} rooms that could be a tesla)"
+            extra += f"  ({n} random hallway(s) within {TESLA_RADIUS} rooms that could be a tesla)"
         if name == "white_key":
             name = lay.white_key_room
         print(f"  +{d:<3} {label:<42} {name:<18} {ZONES[get_zone(y)]}{extra}")
-    print(f"  = {total} rooms total")
+    print(f"  = {total} rooms total, {backtrack} backtrack(s) "
+          f"(walking back into a room you already went through)")
     if tesla:
         print(f"  Chance of a tesla gate near every marked step: {tesla[0] * 100:.0f}%"
               f"  (each random LCZ hallway is a tesla {TESLA_P * 100:.0f}% of the time)")
@@ -682,8 +725,9 @@ def progress_bar(done, total, start, found):
     elapsed = time.time() - start
     rate = done / elapsed if elapsed > 0 else 0.0
     eta = (total - done) / rate if rate > 0 else 0.0
-    if isinstance(found, tuple):                 # route score: (rooms, -tesla chance)
-        found = f"{found[0]} rooms" + (f", tesla {-found[1] * 100:.0f}%" if found[1] else "")
+    if isinstance(found, tuple):                 # route score: (rooms, backtracks, -tesla)
+        found = f"{found[0]} rooms, {found[1]} backtrack" + (
+            f", tesla {-found[2] * 100:.0f}%" if found[2] else "")
     best = f"best {found}" if found is not None else "best -"
     sys.stderr.write(f"\r  [{'#' * filled}{'.' * (width - filled)}] {frac * 100:5.1f}%  "
                      f"{done:,}/{total:,}  {rate:,.0f} seeds/s  ETA {int(eta) // 60}:{int(eta) % 60:02d}  {best}   ")
@@ -808,7 +852,8 @@ def main():
             never = ROUTE_NEVER.get(args.route, ())
             res = walk_route(lay, ROUTES[args.route], never)
             if res:
-                hl = [name for _, name, _, _ in res[1]]
+                hl = [leg[1] for leg in res[1]]
+                lay.path_marks = {t for t in res[4] if t is not None}
                 lay.tesla_marks = {t for step, leg in zip(ROUTES[args.route], res[1])
                                    if TESLA in step[2:] for t in tesla_tiles(lay, leg[3])}
             report(lay, hl)
@@ -823,11 +868,11 @@ def main():
             ap.error("search needs --route or at least one --to")
         best = run_search(args)
         if args.route:
-            print(f'Best seeds for route "{args.route}" (fewest rooms walked, then best tesla odds):')
+            print(f'Best seeds for route "{args.route}" (fewest rooms walked, then fewest backtracks, then best tesla odds):')
             has_tesla = any(TESLA in s[2:] for s in ROUTES[args.route])
-            for (rooms, neg_tesla), seed in best:
+            for (rooms, back, neg_tesla), seed in best:
                 tesla = f"   tesla chance {-neg_tesla * 100:3.0f}%" if has_tesla else ""
-                print(f"  {seed:<16} {rooms} rooms{tesla}")
+                print(f"  {seed:<16} {rooms} rooms   {back} backtrack(s){tesla}")
             if best:
                 print(f'\nSee the route with:  python seedfinder.py show "{best[0][1]}" --route {args.route}')
             return
