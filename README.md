@@ -10,6 +10,7 @@ python3 seedfinder.py search --route silverkey --workers 64         # choose the
 python3 seedfinder.py search --route silverkey --words              # easy word seeds like 'bigfrogpizza'
 python3 seedfinder.py search --route myroute.txt --words            # your own route file
 python3 seedfinder.py show "SEED" --route silverkey                 # map + route for one seed
+python3 seedfinder.py search --route silverkey --diabolical         # the worst maps instead (see below)
 python3 seedfinder.py routes                                        # list the routes in routes/
 python3 seedfinder.py rooms                                         # room names for routes and --to
 ```
@@ -40,3 +41,12 @@ Check a seed in game by setting `Debug Mode = 1` under `[Global]` in
 
 Not predicted: random filler rooms, items, and a rare
 fix-up at the end of generation that can swap two rooms of the same shape.
+
+## --diabolical
+
+The opposite of a normal search, on the same route. It finds maps where the normal shortest
+route walks through the most nasty rooms: 939, 049, 966, the smoky HCZ rooms (096,
+room2_test_hcz) and the EZ server room. Then it ranks by the most rooms walked, the most
+backtracks and the worst tesla odds. The route's `never` rooms are ignored. The route is
+never forced through a room: each leg is still the shortest walk, and nasty rooms only
+decide between walks of equal length. Use `--diabolical` with `show` as well to see that route.

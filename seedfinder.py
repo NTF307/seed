@@ -501,6 +501,7 @@ TESLA = "tesla"
 # Steps marked TELEPORT cost no walking: you are moved there (e.g. leaving the pocket
 # dimension through its exit room puts you in room2_shaft, Event_Scripts_Core.bb).
 TELEPORT = "teleport"
+FLAGS = (TESLA, TELEPORT)
 ROUTES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "routes")
 ROUTE_ROOMS = set(ALL_ROOMS) | {"white_key"}
 
@@ -544,9 +545,9 @@ def load_route_file(path):
                 never += [resolve_room(w, where) for w in words]
                 continue
             flags = [w.strip("[]()").lower() for w in words
-                     if w.strip("[]()").lower() in (TESLA, TELEPORT)]
+                     if w.strip("[]()").lower() in FLAGS]
             rooms = [resolve_room(w, where) for w in words
-                     if w.strip("[]()").lower() not in (TESLA, TELEPORT)]
+                     if w.strip("[]()").lower() not in FLAGS]
             if not rooms:
                 raise RouteError(f"{where}: step '{label}' has no room")
             steps.append((label or rooms[0], rooms, *flags))
@@ -600,32 +601,40 @@ def tesla_chance(lay, positions):
     return total, [len(s) for s in sets]
 
 
-def leg_paths(lay, start, blocked, visited):
-    """Dijkstra from start where each room entered costs (1 room, +1 backtrack if already
-    visited). Among the shortest paths it prefers the one that backtracks least.
-    Returns {tile: (rooms, backtracks)} and a parent map to rebuild the path."""
-    best = {start: (0, 0)}
+def leg_paths(lay, start, blocked, visited, nasty=None):
+    """Dijkstra from start; every room entered costs 1. Among the shortest paths it prefers
+    the one that backtracks least, or with `nasty` (diabolical) the one that walks through
+    the most nasty rooms, then backtracks the most.
+    Returns {tile: (rooms, backtracks, nasty rooms)}, a parent map, and the compare key."""
+    if nasty is None:
+        key = lambda c: (c[0], c[1])
+    else:
+        key = lambda c: (c[0], -c[2], -c[1])
+    best = {start: (0, 0, 0)}
     parent = {start: None}
-    heap = [(0, 0, start)]
+    heap = [(key(best[start]), start)]
     while heap:
-        d, b, (x, y) = heapq.heappop(heap)
-        if (d, b) != best[(x, y)]:
+        k, (x, y) = heapq.heappop(heap)
+        d, b, g = best[(x, y)]
+        if k != key(best[(x, y)]):
             continue
         for n in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):
             if n not in lay.tiles or n in blocked:
                 continue
-            cost = (d + 1, b + (n in visited))
-            if n not in best or cost < best[n]:
+            cost = (d + 1, b + (n in visited),
+                    g + (nasty is not None and n in nasty and n not in visited))
+            if n not in best or key(cost) < key(best[n]):
                 best[n] = cost
                 parent[n] = (x, y)
-                heapq.heappush(heap, (cost[0], cost[1], n))
-    return best, parent
+                heapq.heappush(heap, (key(cost), n))
+    return best, parent, key
 
 
-def walk_route(lay, steps, never=()):
+def walk_route(lay, steps, never=(), nasty=None):
     """Visit the steps in order from the 173 chamber, never entering the `never` rooms.
-    Returns (total, legs, tesla, backtrack, path) or None.
-    legs: (label, room, rooms walked, position, backtracks); tesla: (chance, counts) or None;
+    Each leg is a shortest walk; `nasty` (a set of tiles) only changes which of several
+    equally short walks is taken. Returns (total, legs, tesla, backtrack, path) or None.
+    legs: (label, room, rooms walked, position, backtracks, flags); tesla: (chance, counts) or None;
     backtrack: times you walk back into a room you already went through."""
     pos = lay.rooms.get("cont1_173")
     if pos is None:
@@ -635,17 +644,17 @@ def walk_route(lay, steps, never=()):
     path = [pos]
     total, backtrack, legs, tesla_at = 0, 0, [], []
     for step in steps:
-        label, options = step[0], step[1]
-        cost, parent = leg_paths(lay, pos, blocked, visited)
+        label, options, flags = step[0], step[1], step[2:]
+        cost, parent, key = leg_paths(lay, pos, blocked, visited, nasty)
         best = None
         for name in options:
             p = lay.rooms.get(name)
-            if p is not None and p in cost and (best is None or cost[p] < best[0]):
+            if p is not None and p in cost and (best is None or key(cost[p]) < key(best[0])):
                 best = (cost[p], name, p)
         if best is None:
             return None
-        (d, b), name, p = best
-        if TELEPORT in step[2:]:
+        (d, b, _), name, p = best
+        if TELEPORT in flags:
             d, b = 0, 0                          # moved there, nothing walked
             path.append(None)                    # break in the walked path
             path.append(p)
@@ -659,31 +668,69 @@ def walk_route(lay, steps, never=()):
         visited.update(t for t in path if t is not None)
         total += d
         backtrack += b
-        legs.append((label, name, d, p, b))
-        if TESLA in step[2:]:
+        legs.append((label, name, d, p, b, flags))
+        if TESLA in flags:
             tesla_at.append(p)
         pos = p
     tesla = tesla_chance(lay, tesla_at) if tesla_at else None
     return total, legs, tesla, backtrack, path
 
 
-def route_score(res):
-    """Sort key: fewest rooms walked, then fewest backtracks, then best tesla chance."""
-    total, _, tesla, backtrack, _ = res
-    return (total, backtrack, -round(tesla[0], 4) if tesla else 0.0)
+# --diabolical: rooms you'd rather NOT walk through. The route is not forced through them;
+# seeds whose normal shortest route happens to pass through more of them rank higher.
+# (SCP-680 is not in this version of the game, and SCP-682's roar plays in a random filler
+# room that can't be predicted, so neither can be counted.)
+DIABOLICAL_ROOMS = [
+    "room3_storage",                                  # SCP-939
+    "cont2_049", "cont3_966",                         # SCP-049, SCP-966
+    "cont2c_096", "room2_test_hcz",                   # HCZ rooms full of black smoke
+    # (cont1_035 also smokes, but it's a dead end: a route never passes through it)
+    "room2_servers_ez",                               # EZ server room
+]
 
 
-def print_route(lay, steps, never=()):
-    res = walk_route(lay, steps, never)
+def nasty_tiles(lay):
+    return {lay.rooms[n] for n in DIABOLICAL_ROOMS if n in lay.rooms}
+
+
+def nasty_on_path(lay, path):
+    """Diabolical rooms the walked path goes through, in the order they are entered."""
+    where = {lay.rooms[n]: n for n in DIABOLICAL_ROOMS if n in lay.rooms}
+    seen = []
+    for t in path:
+        if t in where and where[t] not in seen:
+            seen.append(where[t])
+    return seen
+
+
+def route_score(res, lay=None, diabolical=False):
+    """Sort key (smallest is kept): fewest rooms walked, then fewest backtracks, then best
+    tesla chance. Diabolical: most nasty rooms walked through, then most rooms, most
+    backtracks and worst tesla chance."""
+    total, _, tesla, backtrack, path = res
+    t = round(tesla[0], 4) if tesla else 0.0
+    if diabolical:
+        return (-len(nasty_on_path(lay, path)), -total, -backtrack, t)
+    return (total, backtrack, -t)
+
+
+def make_diabolical(route):
+    """Same steps, but the route's 'never' rooms are allowed."""
+    name, steps, _ = route
+    return name + " (diabolical)", steps, []
+
+
+def print_route(lay, steps, never=(), diabolical=False):
+    res = walk_route(lay, steps, never, nasty_tiles(lay) if diabolical else None)
     if res is None:
         print("Route not possible on this seed"
               + (f" without entering {', '.join(never)}." if never else "."))
         return
     total, legs, tesla, backtrack, _ = res
     print(f'Route for seed "{lay.seed}"  (rooms walked through, from the 173 chamber):')
-    for step, (label, name, d, (x, y), b) in zip(steps, legs):
+    for label, name, d, (x, y), b, flags in legs:
         extra = f"  (backtrack {b})" if b else ""
-        if TESLA in step[2:]:
+        if TESLA in flags:
             n = len(tesla_tiles(lay, (x, y)))
             extra += f"  ({n} random hallway(s) within {TESLA_RADIUS} rooms that could be a tesla)"
         if name == "white_key":
@@ -694,6 +741,10 @@ def print_route(lay, steps, never=()):
     if tesla:
         print(f"  Chance of a tesla gate near every marked step: {tesla[0] * 100:.0f}%"
               f"  (each random LCZ hallway is a tesla {TESLA_P * 100:.0f}% of the time)")
+    if diabolical:
+        hit = nasty_on_path(lay, res[4])
+        print(f"  Nasty rooms walked through: {len(hit)} of {len(DIABOLICAL_ROOMS)}"
+              + (f"  ({', '.join(hit)})" if hit else ""))
 
 
 def random_seed(rng):
@@ -729,7 +780,7 @@ def word_seed(rng):
 
 def search_batch(job):
     """Runs in a worker process: try `count` random seeds, return the best ones."""
-    route, to, avoid, style, count, top, rng_seed, min_tesla = job
+    route, to, avoid, style, count, top, rng_seed, min_tesla, diabolical = job
     rng = random.Random(rng_seed)
     best = []
     seen = set()
@@ -742,9 +793,9 @@ def search_batch(job):
             seed = random_seed(rng)
         lay = Layout(seed)
         if route:
-            res = walk_route(lay, route[1], route[2])
-            sc = route_score(res) if res else None
-            if sc is not None and res[2] is not None and res[2][0] < min_tesla:
+            res = walk_route(lay, route[1], route[2], nasty_tiles(lay) if diabolical else None)
+            sc = route_score(res, lay, diabolical) if res else None
+            if sc is not None and not diabolical and res[2] is not None and res[2][0] < min_tesla:
                 sc = None
         else:
             sc = score(lay, to, avoid)
@@ -756,6 +807,13 @@ def search_batch(job):
     return count, sorted(best)[:top]
 
 
+def describe_score(sc):
+    nasty = f"{-sc[0]} nasty, " if len(sc) == 4 else ""
+    rooms, back, tes = sc[-3:]
+    return (f"{nasty}{abs(rooms)} rooms, {abs(back)} backtrack"
+            + (f", tesla {abs(tes) * 100:.0f}%" if tes else ""))
+
+
 def progress_bar(done, total, start, found):
     width = 30
     frac = done / total if total else 1.0
@@ -763,9 +821,8 @@ def progress_bar(done, total, start, found):
     elapsed = time.time() - start
     rate = done / elapsed if elapsed > 0 else 0.0
     eta = (total - done) / rate if rate > 0 else 0.0
-    if isinstance(found, tuple):                 # route score: (rooms, backtracks, -tesla)
-        found = f"{found[0]} rooms, {found[1]} backtrack" + (
-            f", tesla {-found[2] * 100:.0f}%" if found[2] else "")
+    if isinstance(found, tuple):                 # route score, signs flipped by --diabolical
+        found = describe_score(found)
     best = f"best {found}" if found is not None else "best -"
     sys.stderr.write(f"\r  [{'#' * filled}{'.' * (width - filled)}] {frac * 100:5.1f}%  "
                      f"{done:,}/{total:,}  {rate:,.0f} seeds/s  ETA {int(eta) // 60}:{int(eta) % 60:02d}  {best}   ")
@@ -813,7 +870,7 @@ def run_search(args):
         n = min(batch, left)
         style = "words" if args.words else ("numeric" if args.numeric else "random")
         jobs.append((args.route, args.to, args.avoid, style, n, args.top,
-                     random.getrandbits(64), args.min_tesla / 100))
+                     random.getrandbits(64), args.min_tesla / 100, args.diabolical))
         left -= n
     workers = min(workers, len(jobs)) or 1      # no point starting idle workers
 
@@ -860,6 +917,8 @@ def main():
     p_show = sub.add_parser("show", help="print the layout of one seed")
     p_show.add_argument("seed")
     p_show.add_argument("--to", action="append", default=[], help="room to highlight")
+    p_show.add_argument("--diabolical", action="store_true",
+                        help="show the diabolical version of --route")
     p_show.add_argument("--route", metavar="ROUTE",
                         help="also print this route: a name from routes/ or a route file")
     p_search = sub.add_parser("search", help="try many seeds, keep the best")
@@ -876,6 +935,10 @@ def main():
     p_search.add_argument("--min-tesla", type=float, default=0, metavar="PERCENT",
                           help="only keep seeds with at least this %% chance of tesla gates "
                                "near the route's tesla steps, e.g. --min-tesla 50")
+    p_search.add_argument("--diabolical", action="store_true",
+                          help="the opposite: maps where the route walks through the most nasty "
+                               "rooms (939, 049, 966, HCZ smoke rooms, EZ servers), then the most "
+                               "rooms, most backtracks and worst tesla odds; ignores 'never'")
     p_search.add_argument("--words", action="store_true",
                           help="only try easy-to-remember word seeds like 'bigfrogpizza'")
     p_search.add_argument("--workers", type=int, default=os.cpu_count() or 1,
@@ -891,6 +954,8 @@ def main():
             route = find_route(args.route)
         except (RouteError, OSError) as e:
             ap.exit(2, f"Route error: {e}\n")
+        if args.diabolical:
+            route = make_diabolical(route)
         args.route = route                       # workers get the steps, not a name
 
     if args.cmd == "rooms":
@@ -908,15 +973,16 @@ def main():
         if route:
             _, steps, never = route
             hl = [o for step in steps for o in step[1]]
-            res = walk_route(lay, steps, never)
+            nasty = nasty_tiles(lay) if args.diabolical else None
+            res = walk_route(lay, steps, never, nasty)
             if res:
                 hl = [leg[1] for leg in res[1]]
                 lay.path_marks = {t for t in res[4] if t is not None}
-                lay.tesla_marks = {t for step, leg in zip(steps, res[1])
-                                   if TESLA in step[2:] for t in tesla_tiles(lay, leg[3])}
+                lay.tesla_marks = {t for leg in res[1]
+                                   if TESLA in leg[5] for t in tesla_tiles(lay, leg[3])}
             report(lay, hl)
             print()
-            print_route(lay, steps, never)
+            print_route(lay, steps, never, args.diabolical)
             if never:
                 print(f"  Never enters: {', '.join(never)}")
         else:
@@ -927,13 +993,20 @@ def main():
         best = run_search(args)
         if route:
             name, steps, _ = route
-            print(f'Best seeds for route "{name}" (fewest rooms walked, then fewest backtracks, then best tesla odds):')
+            if args.diabolical:
+                print(f'Most diabolical seeds for route "{name}" (most nasty rooms on the way, '
+                      f'then most rooms walked, most backtracks, worst tesla odds):')
+            else:
+                print(f'Best seeds for route "{name}" (fewest rooms walked, then fewest backtracks, then best tesla odds):')
             has_tesla = any(TESLA in s[2:] for s in steps)
-            for (rooms, back, neg_tesla), seed in best:
-                tesla = f"   tesla chance {-neg_tesla * 100:3.0f}%" if has_tesla else ""
-                print(f"  {seed:<16} {rooms} rooms   {back} backtrack(s){tesla}")
+            for sc, seed in best:
+                rooms, back, tes = sc[-3:]
+                nasty = f"{-sc[0]} nasty rooms   " if len(sc) == 4 else ""
+                tesla = f"   tesla chance {abs(tes) * 100:3.0f}%" if has_tesla else ""
+                print(f"  {seed:<16} {nasty}{abs(rooms)} rooms   {abs(back)} backtrack(s){tesla}")
             if best:
-                print(f'\nSee the route with:  python seedfinder.py show "{best[0][1]}" --route "{route_arg}"')
+                flag = " --diabolical" if args.diabolical else ""
+                print(f'\nSee the route with:  python seedfinder.py show "{best[0][1]}" --route "{route_arg}"{flag}')
             return
         print(f"Best seeds for: close to {', '.join(args.to)}"
               + (f"; far from {', '.join(args.avoid)}" if args.avoid else ""))
