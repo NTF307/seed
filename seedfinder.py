@@ -8,6 +8,8 @@ Blitz3D's random number generator. It works out where the hand-placed rooms
     python seedfinder.py search --route silverkey [--tries 300000] [--workers 12]
     python seedfinder.py search --route myroute.txt      (your own route file)
     python seedfinder.py routes            (list the route files in routes/)
+    python seedfinder.py search --route silverkey --all   (every map the game can make)
+    python seedfinder.py makeseed catdotdesk13            (other seeds for the same map)
     python seedfinder.py search --to 914 --to gate_a [--tries 200000] [--top 15]
     python seedfinder.py rooms             (list room names usable with --to/--avoid)
 
@@ -141,8 +143,9 @@ ALL_ROOMS = sorted({e[2] for e in FORCED if isinstance(e, tuple)}
 
 
 class Layout:
-    def __init__(self, seed):
+    def __init__(self, seed, number=None):
         self.seed = seed
+        self.number = generate_seed_number(seed) if number is None else number
         self.grid = [0] * ((G + 1) ** 2)     # PowTwo(MapGridSize + 1)
         self.rooms = {}                      # name -> (x, y)
         self.tiles = {}                      # (x, y) -> name or shape glyph
@@ -152,7 +155,7 @@ class Layout:
     def _place_white_key(self):
         """Loading_Core.bb reseeds, then: I_005\\ChanceToSpawn = Rand(3), KEY2_SPAWNRATE = Rand(6).
         KEY2_SPAWNRATE picks the one room that gets the White Key (Map_Rooms_Core.bb)."""
-        rng = BlitzRandom(generate_seed_number(self.seed))
+        rng = BlitzRandom(self.number)
         rng.rand(3)
         self.key2 = rng.rand(6)
         room = WHITE_KEY_ROOMS[self.key2]
@@ -171,7 +174,7 @@ class Layout:
         return min(self.g(x, y), 1)
 
     def _generate(self):
-        rng = BlitzRandom(generate_seed_number(self.seed))
+        rng = BlitzRandom(self.number)
         g, s, m = self.g, self.s, self.m
 
         x, y = idiv(G, 2), G - 2
@@ -778,20 +781,134 @@ def word_seed(rng):
             return seed
 
 
+# ------------------------------------------------------------ every map, and seeds for it
+
+# A seed is at most 15 typeable characters and character i is shifted left by i, so
+# GenerateSeedNumber never goes past 21 bits: these are all the maps the game can make.
+MAX_MAP = 1 << 21
+
+
+def map_number(seed):
+    """The map a seed makes (an int is already a map number). SeedRnd masks the sign bit and
+    turns 0 into 1, so seeds that land on the same value make the same map."""
+    n = seed if isinstance(seed, int) else generate_seed_number(seed)
+    return (n & 0x7FFFFFFF) or 1
+
+
+_WORD_TABLES = None
+
+
+def _raw_hash(s):
+    h = 0
+    for i, ch in enumerate(s):
+        h ^= ord(ch) << i
+    return h
+
+
+def _word_tables():
+    """Prefixes (1-2 words) and a lookup of suffixes (word, NN, word+NN, 2 words) by hash.
+    Since hash(a + b) = hash(a) ^ (hash(b) << len(a)), a target only needs one lookup per prefix."""
+    global _WORD_TABLES
+    if _WORD_TABLES is None:
+        words = sorted(set(WORDS))
+        nums = [str(i) for i in range(10, 100)]
+        prefixes = [(w, 1) for w in words] + [(a + b, 2) for a in words for b in words
+                                              if len(a + b) <= 13]
+        suffixes = {}
+        for text, nw, num in ([(w, 1, 0) for w in words] + [(n, 0, 1) for n in nums]
+                              + [(w + n, 1, 1) for w in words for n in nums]
+                              + [(a + b, 2, 0) for a in words for b in words if len(a + b) <= 12]):
+            suffixes.setdefault(_raw_hash(text), []).append((text, nw, num))
+        _WORD_TABLES = prefixes, suffixes
+    return _WORD_TABLES
+
+
+def word_seeds_for(n):
+    """Word seeds (up to 4 words, maybe a 2-digit number) that make map n, nicest first."""
+    prefixes, suffixes = _word_tables()
+    found = set()
+    for text, nw, num in suffixes.get(n, []):                     # a suffix on its own
+        found.add((num, nw, len(text), text))
+    for ptext, pnw in prefixes:
+        if _raw_hash(ptext) == n:
+            found.add((0, pnw, len(ptext), ptext))
+        L = len(ptext)
+        need = n ^ _raw_hash(ptext)
+        if need & ((1 << L) - 1):
+            continue
+        for stext, snw, num in suffixes.get(need >> L, ()):
+            if L + len(stext) <= 15:
+                found.add((num, pnw + snw, L + len(stext), ptext + stext))
+    return [t[3] for t in sorted(found)]
+
+
+def letter_seed_for(n, alphabet, limit=200000):
+    """A seed made of `alphabet` characters that makes map n, or None. Character i is the last
+    one that can change bit i, so it is picked to get bit i right; the top bits are checked
+    at the end."""
+    rng = random.Random(n)
+    for length in range(1, 16):
+        if n >> (length + 6):
+            continue                             # too short to reach n's highest bit
+        budget = [limit]
+        out = []
+
+        def dfs(i, acc):
+            if i == length:
+                return acc == n
+            budget[0] -= 1
+            if budget[0] < 0:
+                return False
+            chars = list(alphabet)
+            rng.shuffle(chars)
+            for c in chars:
+                a = acc ^ (ord(c) << i)
+                if (a >> i) & 1 == (n >> i) & 1:
+                    out.append(c)
+                    if dfs(i + 1, a):
+                        return True
+                    out.pop()
+            return False
+
+        if dfs(0, 0):
+            return "".join(out)
+    return None
+
+
+def seeds_for(n, count=3):
+    """Typeable seeds for map n: word seeds first, then plain letters."""
+    n = map_number(n)
+    seeds = word_seeds_for(n)[:count]
+    if len(seeds) < count:
+        for alphabet in (string.ascii_lowercase, string.ascii_lowercase + string.digits,
+                         string.ascii_letters + string.digits):
+            s = letter_seed_for(n, alphabet)
+            if s and s not in seeds:
+                seeds.append(s)
+                break
+    return [s for s in seeds if map_number(s) == n]
+
+
 def search_batch(job):
     """Runs in a worker process: try `count` random seeds, return the best ones."""
     route, to, avoid, style, count, top, rng_seed, min_tesla, diabolical = job
     rng = random.Random(rng_seed)
     best = []
     seen = set()
-    for _ in range(count):
-        if style == "numeric":
+    numbers = range(rng_seed, rng_seed + count) if style == "all" else None
+    for i in range(count):
+        if numbers is not None:
+            seed = numbers[i]                    # a map number, made into a seed at the end
+        elif style == "numeric":
             seed = str(rng.randint(0, 2_000_000_000))
         elif style == "words":
             seed = word_seed(rng)
         else:
             seed = random_seed(rng)
-        lay = Layout(seed)
+        key = map_number(seed)
+        if key in seen:                          # many seeds make the same map
+            continue
+        lay = Layout(f"#{seed}", number=seed) if numbers is not None else Layout(seed)
         if route:
             res = walk_route(lay, route[1], route[2], nasty_tiles(lay) if diabolical else None)
             sc = route_score(res, lay, diabolical) if res else None
@@ -799,8 +916,8 @@ def search_batch(job):
                 sc = None
         else:
             sc = score(lay, to, avoid)
-        if sc is not None and seed not in seen:
-            seen.add(seed)
+        seen.add(key)
+        if sc is not None:
             best.append((sc, seed))
             if len(best) > top * 4:
                 best = sorted(best)[:top]
@@ -865,16 +982,24 @@ def iter_results_workers(jobs, procs, result_q):
 def run_search(args):
     workers = max(1, args.workers)
     batch = 500                                  # seeds per job: small enough for a smooth bar
-    jobs, left = [], args.tries
+    # --all keeps extra results in case a map has no typeable seed (none seen so far)
+    top = args.top * 2 if args.all else args.top
+    if args.all:
+        args.tries = MAX_MAP - 1                 # map 0 is the same as map 1
+    jobs, left, first = [], args.tries, 1
     while left > 0:
         n = min(batch, left)
-        style = "words" if args.words else ("numeric" if args.numeric else "random")
-        jobs.append((args.route, args.to, args.avoid, style, n, args.top,
-                     random.getrandbits(64), args.min_tesla / 100, args.diabolical))
+        style = ("all" if args.all else "words" if args.words
+                 else "numeric" if args.numeric else "random")
+        start_at = first if args.all else random.getrandbits(64)
+        jobs.append((args.route, args.to, args.avoid, style, n, top,
+                     start_at, args.min_tesla / 100, args.diabolical))
+        first += n
         left -= n
     workers = min(workers, len(jobs)) or 1      # no point starting idle workers
 
-    print(f"Testing {args.tries:,} seeds on {workers} worker(s)...", file=sys.stderr)
+    what = "every possible map" if args.all else "seeds"
+    print(f"Testing {args.tries:,} {what} on {workers} worker(s)...", file=sys.stderr)
     best, done, start = [], 0, time.time()
     procs = []
     if workers == 1:
@@ -895,10 +1020,10 @@ def run_search(args):
     try:
         for count, found in results:
             done += count
-            merged = {}                         # different workers can hit the same seed
+            merged = {}                         # different seeds can make the same map
             for sc, seed in best + found:
-                merged.setdefault(seed, sc)
-            best = sorted((sc, seed) for seed, sc in merged.items())[:args.top]
+                merged.setdefault(map_number(seed), (sc, seed))
+            best = sorted(merged.values())[:top]
             progress_bar(done, args.tries, start, best[0][0] if best else None)
     except KeyboardInterrupt:
         sys.stderr.write("\n  Stopped early, showing the best so far.\n")
@@ -908,6 +1033,17 @@ def run_search(args):
         for p in procs:
             p.join(timeout=5)
     sys.stderr.write(f"\n  Done in {time.time() - start:.0f}s\n\n")
+    if args.all:                                 # turn the map numbers into typeable seeds
+        typed = []
+        for sc, n in best:
+            got = seeds_for(n, 1)
+            if got:
+                typed.append((sc, got[0]))
+            else:
+                sys.stderr.write(f"  (map #{n} has no typeable seed, skipped)\n")
+            if len(typed) == args.top:
+                break
+        best = typed
     return best
 
 
@@ -932,6 +1068,9 @@ def main():
     p_search.add_argument("--tries", type=int, default=100000)
     p_search.add_argument("--top", type=int, default=10)
     p_search.add_argument("--numeric", action="store_true", help="only try number seeds")
+    p_search.add_argument("--all", action="store_true",
+                          help=f"test every map the game can make ({MAX_MAP - 1:,}) instead of "
+                               "random seeds, then make a typeable seed for each winner")
     p_search.add_argument("--min-tesla", type=float, default=0, metavar="PERCENT",
                           help="only keep seeds with at least this %% chance of tesla gates "
                                "near the route's tesla steps, e.g. --min-tesla 50")
@@ -945,6 +1084,10 @@ def main():
                           help="processes to run at once (default: all CPU cores)")
     sub.add_parser("rooms", help="list named rooms")
     sub.add_parser("routes", help="list the route files in routes/")
+    p_make = sub.add_parser("makeseed", help="typeable seeds for a map number, or other seeds "
+                                             "that make the same map as a seed")
+    p_make.add_argument("map", help="a map number like 120993, or a seed like catdotdesk13")
+    p_make.add_argument("--count", type=int, default=10)
     args = ap.parse_args()
 
     route = None
@@ -960,6 +1103,12 @@ def main():
 
     if args.cmd == "rooms":
         print("\n".join(ALL_ROOMS + ["white_key   (whichever room has the White Key this seed)"]))
+    elif args.cmd == "makeseed":
+        n = int(args.map) if args.map.isdigit() and int(args.map) < MAX_MAP else map_number(args.map)
+        n = map_number(n)
+        print(f"Map #{n}. Seeds that make it:")
+        for seed in seeds_for(n, args.count):
+            print(f"  {seed}")
     elif args.cmd == "routes":
         for name in route_names():
             try:
@@ -1003,7 +1152,8 @@ def main():
                 rooms, back, tes = sc[-3:]
                 nasty = f"{-sc[0]} nasty rooms   " if len(sc) == 4 else ""
                 tesla = f"   tesla chance {abs(tes) * 100:3.0f}%" if has_tesla else ""
-                print(f"  {seed:<16} {nasty}{abs(rooms)} rooms   {abs(back)} backtrack(s){tesla}")
+                print(f"  {seed:<16} {nasty}{abs(rooms)} rooms   {abs(back)} backtrack(s){tesla}"
+                      f"   (map #{map_number(seed)})")
             if best:
                 flag = " --diabolical" if args.diabolical else ""
                 print(f'\nSee the route with:  python seedfinder.py show "{best[0][1]}" --route "{route_arg}"{flag}')

@@ -11,6 +11,8 @@ python3 seedfinder.py search --route silverkey --words              # easy word 
 python3 seedfinder.py search --route myroute.txt --words            # your own route file
 python3 seedfinder.py show "SEED" --route silverkey                 # map + route for one seed
 python3 seedfinder.py search --route silverkey --diabolical         # the worst maps instead (see below)
+python3 seedfinder.py search --route silverkey --all               # test EVERY possible map (~2.1 million)
+python3 seedfinder.py makeseed catdotdesk13                         # other seeds that make the same map
 python3 seedfinder.py routes                                        # list the routes in routes/
 python3 seedfinder.py rooms                                         # room names for routes and --to
 ```
@@ -50,3 +52,12 @@ room2_test_hcz) and the EZ server room. Then it ranks by the most rooms walked, 
 backtracks and the worst tesla odds. The route's `never` rooms are ignored. The route is
 never forced through a room: each leg is still the shortest walk, and nasty rooms only
 decide between walks of equal length. Use `--diabolical` with `show` as well to see that route.
+
+## Every map: --all
+
+The game turns a seed into a number, and a 15-character seed can't make a number past 2^21,
+so the game can only make 2,097,151 different maps (many seeds share one map:
+`catdotdesk13`, `sillybrick95` and `gemclamlog97` are all map #120993). `--all` tests every
+one of them, so the result is the true best (or, with `--diabolical`, the true worst) for the
+route. It then works backwards from each winning map number to a seed you can type: a word
+seed if one exists (about 3 maps in 4), otherwise plain letters and digits.
