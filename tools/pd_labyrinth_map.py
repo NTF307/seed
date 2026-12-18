@@ -1,103 +1,123 @@
-"""Top-down map of the pocket-dimension labyrinth that SCP-005's chamber sends you to (UER 2.2 Beta).
+"""Simple top-down map of the pocket-dimension labyrinth that SCP-005's chamber sends you to.
 
-    python tools/pd_labyrinth_map.py [GAME_FOLDER] [OUT.png]
+    python tools/pd_labyrinth_map.py [--game GAME_FOLDER] [--out OUT.png] [--seed SEED [--version N]]
 
 The labyrinth is part of GFX/Map/Room Parts/dimension_106_3.rmesh and never changes. Positions
-below come from FillRoom (r_dimension_106, Map_Rooms_Core.bb) and UpdateEvent_Dimension_106
-(Event_Scripts_Core.bb), in room units, the same space as the mesh.
+come from FillRoom (r_dimension_106, Map_Rooms_Core.bb) and UpdateEvent_Dimension_106
+(Event_Scripts_Core.bb), in room units, the same space as the mesh. With --seed, the title says
+whether that seed has the SCP-005 trap at all.
 """
-import math
+import argparse
 import os
 import sys
 
 from PIL import Image, ImageDraw, ImageFont
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
 from rmesh import read_rmesh  # noqa: E402
 
 GAME = r"C:\Games\SCP - Containment Breach Ultimate Edition Reborn"
-FLOOR_Y = (2500, 2700)                 # labyrinth floor height
-CEIL_Y = 3400
-AREA = (3000, 12000, -2000, 5500)      # x0, x1, z0, z1 searched for labyrinth geometry
+FLOOR_Y, CEIL_Y = 2574, 3300
+BOX = (4000, 10300, -100, 3100)        # the labyrinth itself (x0, x1, z0, z1), room units
 
 # Doors that only open with SCP-005 (KEY_005): (x, z, angle)
 DOORS = [(5187, 2523, 180), (5521, 1641, 180), (9128, 2160, 180), (8523, 1728, 180),
          (9880, 1212, 180), (5299, 360, 90), (7807, 1259, 90), (8196, 1404, 90),
          (8143, 360, 90), (9709, 888, 90)]
-# The event picks Objects[Rand(21, 24)] for you and Objects[25] for SCP-106
-# (FillRoom's comments call 21 the 106 spawn, but the event uses it for the player).
-PLAYER_SPAWNS = {"A": (7211, 1566), "B": (5261, 2700), "C": (6835, 2378), "D": (7925, 201)}
-SCP106_SPAWN = (8380, 2301)
-# Getting this far from this point ends the labyrinth: you are sent back to SCP-005's chamber.
-EXIT_CENTRE, EXIT_RADIUS = (7202, 1502), 3678
+# The event picks Objects[Rand(21, 24)] for you and Objects[25] for SCP-106.
+SPAWNS = {"A": (7211, 1566), "B": (5261, 2700), "C": (6835, 2378), "D": (7925, 201)}
+SCP106 = (8380, 2301)
+# The two openings in the outer wall: (label, x, z, direction)
+EXITS = [("EXIT", 10172, 1822, +1), ("EXIT", 4164, 1643, -1)]
+
+
+def wall_segments(tris):
+    """Walls are vertical, so seen from above each triangle is a line: keep its two ends."""
+    segs = []
+    for t in tris:
+        if not all(BOX[0] <= p[0] <= BOX[1] + 1300 and BOX[2] <= p[2] <= BOX[3] for p in t):
+            continue
+        ys = [p[1] for p in t]
+        if min(ys) < FLOOR_Y - 30 or max(ys) > CEIL_Y or max(ys) - min(ys) < 100:
+            continue                                        # floor, ceiling or other parts
+        (ax, _, az), (bx, _, bz), (cx, _, cz) = t
+        if abs((bx - ax) * (cz - az) - (cx - ax) * (bz - az)) > 2000:
+            continue                                        # not vertical: a slope, skip
+        pts = sorted({(round(p[0]), round(p[2])) for p in t})
+        if len(pts) >= 2 and pts[0] != pts[-1]:
+            segs.append((pts[0], pts[-1]))
+    return segs
 
 
 def main():
-    game = sys.argv[1] if len(sys.argv) > 1 else GAME
-    out = sys.argv[2] if len(sys.argv) > 2 else "pd_labyrinth.png"
-    tris = read_rmesh(os.path.join(game, "GFX", "Map", "Room Parts", "dimension_106_3.rmesh"))
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--game", default=GAME)
+    ap.add_argument("--out", default="pd_labyrinth.png")
+    ap.add_argument("--seed", help="say whether this seed has the SCP-005 trap")
+    ap.add_argument("--version", type=int, default=2)
+    args = ap.parse_args()
 
-    x0, x1, z0, z1 = AREA
-    inside = lambda p: x0 < p[0] < x1 and z0 < p[2] < z1
-    floors, walls = [], []
-    for t in tris:
-        if not all(inside(p) for p in t):
-            continue
-        ys = [p[1] for p in t]
-        if all(FLOOR_Y[0] <= y <= FLOOR_Y[1] for y in ys):
-            floors.append(t)
-        elif min(ys) >= FLOOR_Y[0] - 50 and max(ys) <= CEIL_Y and max(ys) - min(ys) > 100:
-            walls.append(t)
+    tris = read_rmesh(os.path.join(args.game, "GFX", "Map", "Room Parts", "dimension_106_3.rmesh"))
+    segs = wall_segments(tris)
 
-    # fit the floor plus the exit circle
-    pts = [p for t in floors for p in t]
-    bx0 = min(min(p[0] for p in pts), EXIT_CENTRE[0] - EXIT_RADIUS) - 200
-    bx1 = max(max(p[0] for p in pts), EXIT_CENTRE[0] + EXIT_RADIUS) + 200
-    bz0 = min(min(p[2] for p in pts), EXIT_CENTRE[1] - EXIT_RADIUS) - 200
-    bz1 = max(max(p[2] for p in pts), EXIT_CENTRE[1] + EXIT_RADIUS) + 200
-    scale = 1600 / (bx1 - bx0)
-    W, H = 1600, int((bz1 - bz0) * scale) + 90
-    to_px = lambda x, z: ((x - bx0) * scale, (bz1 - z) * scale + 90)
+    pad, top = 140, 120 if args.seed else 80
+    scale = 1400 / (BOX[1] - BOX[0])
+    W = int((BOX[1] - BOX[0]) * scale) + 2 * pad
+    H = int((BOX[3] - BOX[2]) * scale) + top + 70
+    px = lambda x, z: (pad + (x - BOX[0]) * scale, top + (BOX[3] - z) * scale)
 
-    img = Image.new("RGB", (W, H), (18, 14, 12))
+    bg, floor, wall = (24, 22, 20), (60, 52, 44), (225, 215, 200)
+    img = Image.new("RGB", (W, H), bg)
     d = ImageDraw.Draw(img)
     try:
-        font = ImageFont.truetype("arial.ttf", 22)
-        small = ImageFont.truetype("arial.ttf", 17)
+        big, mid, small = (ImageFont.truetype("arialbd.ttf", 30), ImageFont.truetype("arialbd.ttf", 22),
+                           ImageFont.truetype("arial.ttf", 18))
     except OSError:
-        font = small = ImageFont.load_default()
+        big = mid = small = ImageFont.load_default()
 
-    cx, cz = to_px(*EXIT_CENTRE)
-    r = EXIT_RADIUS * scale
-    d.ellipse((cx - r, cz - r, cx + r, cz + r), outline=(70, 160, 90), width=3)
-    for t in floors:
-        d.polygon([to_px(p[0], p[2]) for p in t], fill=(92, 78, 64))
-    for t in walls:
-        for a, b in ((0, 1), (1, 2), (2, 0)):
-            d.line([to_px(t[a][0], t[a][2]), to_px(t[b][0], t[b][2])], fill=(40, 30, 26), width=2)
+    d.rectangle([px(4164, 3004), px(10172, 68)], fill=floor)
+    for a, b in segs:
+        d.line([px(*a), px(*b)], fill=wall, width=11)
+    for x, z, ang in DOORS:                               # closed unless you carry SCP-005
+        h = 95
+        a, b = ((x - h, z), (x + h, z)) if ang == 180 else ((x, z - h), (x, z + h))
+        d.line([px(*a), px(*b)], fill=floor, width=13)
+        d.line([px(*a), px(*b)], fill=(230, 190, 40), width=7)
 
-    for x, z, ang in DOORS:
-        px, pz = to_px(x, z)
-        half = 100 * scale
-        if ang == 180:      # door facing along z: drawn as a line along x
-            d.line([(px - half, pz), (px + half, pz)], fill=(230, 200, 40), width=7)
+    for label, x, z, dx in EXITS:
+        ex, ez = px(x, z)
+        tip = ex + dx * 75
+        d.polygon([(tip, ez), (tip - dx * 34, ez - 22), (tip - dx * 34, ez + 22)], fill=(90, 220, 110))
+        d.line([(ex, ez), (tip - dx * 30, ez)], fill=(90, 220, 110), width=12)
+        tw = d.textlength(label, font=mid)
+        d.text((tip + (10 if dx > 0 else -10 - tw), ez - 13), label, fill=(90, 220, 110), font=mid)
+
+    for name, (x, z) in SPAWNS.items():
+        cx, cz = px(x, z)
+        d.ellipse((cx - 17, cz - 17, cx + 17, cz + 17), fill=(60, 140, 255), outline="white", width=2)
+        d.text((cx, cz), name, fill="white", font=mid, anchor="mm")
+    cx, cz = px(*SCP106)
+    d.ellipse((cx - 17, cz - 17, cx + 17, cz + 17), fill=(220, 45, 40), outline="white", width=2)
+    d.text((cx + 24, cz), "106", fill=(255, 120, 110), font=mid, anchor="lm")
+
+    y = 16
+    if args.seed:
+        sys.path.insert(0, os.path.dirname(HERE))
+        from seedfinder import Layout
+        lay = Layout(args.seed, version=args.version)
+        if lay.scp005 == 1:
+            steps = lay.distances(lay.rooms["cont1_173"])[lay.rooms["cont1_005"]]
+            msg = f'Seed "{args.seed}": SCP-005 trap ON  (005\'s chamber is {steps} rooms from the start)'
         else:
-            d.line([(px, pz - half), (px, pz + half)], fill=(230, 200, 40), width=7)
-    for name, (x, z) in PLAYER_SPAWNS.items():
-        px, pz = to_px(x, z)
-        d.ellipse((px - 11, pz - 11, px + 11, pz + 11), fill=(70, 150, 255))
-        d.text((px + 14, pz - 12), name, fill=(150, 200, 255), font=font)
-    px, pz = to_px(*SCP106_SPAWN)
-    d.ellipse((px - 12, pz - 12, px + 12, pz + 12), fill=(220, 50, 40))
-    d.text((px + 15, pz - 12), "106", fill=(255, 120, 110), font=font)
-
-    d.text((14, 10), "Pocket dimension labyrinth (SCP-005 trap)  -  UER 2.2 Beta, same in every game",
-           fill=(235, 225, 210), font=font)
-    d.text((14, 44), "Blue A-D: where you can land (random)   Red: SCP-106 starts here   "
-           "Yellow: doors only SCP-005 opens   Green circle: get outside it to escape to SCP-005's room",
-           fill=(200, 190, 175), font=small)
-    img.save(out)
-    print(f"{len(floors)} floor and {len(walls)} wall triangles -> {out}")
+            msg = f'Seed "{args.seed}": no SCP-005 trap on this seed, you can\'t get here'
+        d.text((pad, y), msg, fill=(255, 210, 90), font=big)
+        y += 44
+    d.text((pad, y), "SCP-005 labyrinth (pocket dimension)", fill="white", font=big)
+    leg = "A-D  you land on one at random      106  starts here      yellow  doors only SCP-005 opens"
+    d.text((pad, H - 45), leg, fill=(200, 195, 185), font=small)
+    img.save(args.out)
+    print(f"{len(segs)} wall pieces -> {args.out}")
 
 
 if __name__ == "__main__":

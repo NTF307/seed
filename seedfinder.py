@@ -10,6 +10,7 @@ Blitz3D's random number generator. It works out where the hand-placed rooms
     python seedfinder.py routes            (list the route files in routes/)
     python seedfinder.py search --route silverkey --all   (every map the game can make)
     python seedfinder.py makeseed catdotdesk13            (other seeds for the same map)
+    add --version 1 to show/search for UER 1.5.6 (default: 2 = UER 2.2 Beta)
     python seedfinder.py search --to 914 --to gate_a [--tries 200000] [--top 15]
     python seedfinder.py rooms             (list room names usable with --to/--avoid)
 
@@ -137,14 +138,40 @@ LCZ_ROOM3_ORDERS = {
 WHITE_KEY_ROOMS = {1: "cont1_173", 2: "room2_gw_2", 3: "room2_closets",
                    4: "cont2c_066_1162_arc", 5: "room2_storage", 6: "cont2_1123"}
 
-ALL_ROOMS = sorted({e[2] for e in FORCED if isinstance(e, tuple)}
+# UER v1.5.6 (Jabka666/scpcb-ue-my tag v1.5.6) differs from 2.2 Beta in CreateMap only here:
+# room3_storage gets a random weight Rnd(0.2, 0.6) and there is no Rand(3) order, SCP-513 is
+# in HCZ, one EZ corner room has another name, and each zone needs only one ROOM4.
+def _forced_v15():
+    out = []
+    for e in FORCED:
+        if e == "LCZ_ROOM3":
+            out.append("LCZ_ROOM3_V15")
+        elif e == (1, ROOM3, "cont3_966", 0.8):
+            out += [(1, ROOM3, "cont3_513", 0.5), e]
+        elif e == (2, ROOM2C, "room2c_research", 0.0):
+            out.append((2, ROOM2C, "room2c_2_ez", 0.0))
+        else:
+            out.append(e)
+    return out
+
+
+VERSIONS = {
+    # forced rooms, minimum ROOM4 per zone, tesla share of random LCZ hallways (rooms.ini)
+    2: {"name": "UER 2.2 Beta", "forced": FORCED, "min_room4": 2, "tesla_p": 60 / 320},
+    1: {"name": "UER 1.5.6", "forced": _forced_v15(), "min_room4": 1, "tesla_p": 70 / 345},
+}
+DEFAULT_VERSION = 2
+
+ALL_ROOMS = sorted({e[2] for v in VERSIONS.values() for e in v["forced"] if isinstance(e, tuple)}
                    | {n for o in LCZ_ROOM3_ORDERS.values() for n, _ in o}
                    | {"checkpoint_lcz_hcz", "checkpoint_hcz_ez"})
 
 
 class Layout:
-    def __init__(self, seed, number=None):
+    def __init__(self, seed, number=None, version=DEFAULT_VERSION):
         self.seed = seed
+        self.version = version
+        self.tesla_p = VERSIONS[version]["tesla_p"]
         self.number = generate_seed_number(seed) if number is None else number
         self.grid = [0] * ((G + 1) ** 2)     # PowTwo(MapGridSize + 1)
         self.rooms = {}                      # name -> (x, y)
@@ -293,7 +320,7 @@ class Layout:
             y_max = G - 2 if i == 0 else TRANSITION[i - 1] - 2
             x_min, x_max = 1, G - 2
 
-            if amount[ROOM4][i] < 2:
+            if amount[ROOM4][i] < VERSIONS[self.version]["min_room4"]:
                 temp = 0
                 for y in range(y_min, y_max + 1):
                     for x in range(x_min, x_max + 1):
@@ -374,10 +401,14 @@ class Layout:
                     map_room[rtype][pos - off] = name
                     return
 
-        for entry in FORCED:
+        for entry in VERSIONS[self.version]["forced"]:
             if entry == "LCZ_ROOM3":
                 for name, w in LCZ_ROOM3_ORDERS[rng.rand(3)]:
                     set_room(0, ROOM3, name, w)
+            elif entry == "LCZ_ROOM3_V15":     # SetRoom(0, ROOM3, "room3_storage", Rnd(0.2, 0.6))
+                w = f32(f32(rng._rnd() * f32(f32(0.6) - f32(0.2))) + f32(0.2))
+                set_room(0, ROOM3, "room3_storage", w)
+                set_room(0, ROOM3, "cont3_372", 0.8)
             else:
                 set_room(*entry)
 
@@ -468,7 +499,7 @@ class Layout:
 def report(lay, targets):
     start = lay.rooms.get("cont1_173")
     dist = lay.distances(start)
-    print(f'Seed "{lay.seed}"   (S = start / 173, * = your targets, G = gate, '
+    print(f'Seed "{lay.seed}"  [{VERSIONS[lay.version]["name"]}]   (S = start / 173, * = your targets, G = gate, '
           f'= checkpoint, # other named room, o = room on your path, '
           f't = hallway that may be a tesla, '
           f'1/2/c/3/4 = filler room shapes)\n')
@@ -485,7 +516,7 @@ def report(lay, targets):
 SCP005_SPOTS = {
     1: "in its chamber (cont1_005). Walking up to it springs SCP-106's trap: the floor drops "
        "you into the pocket dimension's labyrinth (map: tools/pd_labyrinth_map.py).",
-    2: "crystallized, in SCP-409's chamber (cont2_409). No 106 trap; the doors of SCP-005's and SCP-409's chambers start open.",
+    2: "crystallized, in SCP-409's chamber (cont2_409). No 106 trap.",
     3: "in room2_scientists (EZ). No 106 trap.",
 }
 
@@ -586,7 +617,7 @@ def find_route(arg):
 
 # Random straight hallways in LCZ: room2_tesla_lcz has commonness 60 of 320 (rooms.ini).
 # Which filler goes where can't be predicted, so each one counts as an independent 60/320.
-TESLA_P = 60 / 320
+TESLA_P = 60 / 320             # 2.2 Beta; each Layout carries its version's value
 TESLA_RADIUS = 2               # "near" = within this many rooms
 
 
@@ -600,7 +631,7 @@ def tesla_tiles(lay, pos):
 def tesla_chance(lay, positions):
     """Chance that every position has at least one tesla gate near it (inclusion-exclusion)."""
     sets = [tesla_tiles(lay, p) for p in positions]
-    q = 1 - TESLA_P
+    q = 1 - lay.tesla_p
     total = 0.0
     n = len(sets)
     for mask in range(1 << n):                   # P(all) = sum over subsets of (-1)^k q^|union|
@@ -753,7 +784,7 @@ def print_route(lay, steps, never=(), diabolical=False):
           f"(walking back into a room you already went through)")
     if tesla:
         print(f"  Chance of a tesla gate near every marked step: {tesla[0] * 100:.0f}%"
-              f"  (each random LCZ hallway is a tesla {TESLA_P * 100:.0f}% of the time)")
+              f"  (each random LCZ hallway is a tesla {lay.tesla_p * 100:.0f}% of the time)")
     if diabolical:
         hit = nasty_on_path(lay, res[4])
         print(f"  Nasty rooms walked through: {len(hit)} of {len(DIABOLICAL_ROOMS)}"
@@ -901,7 +932,7 @@ def seeds_for(n, count=3):
 
 def search_batch(job):
     """Runs in a worker process: try `count` random seeds, return the best ones."""
-    route, to, avoid, style, count, top, rng_seed, min_tesla, diabolical = job
+    route, to, avoid, style, count, top, rng_seed, min_tesla, diabolical, version = job
     rng = random.Random(rng_seed)
     best = []
     seen = set()
@@ -918,7 +949,8 @@ def search_batch(job):
         key = map_number(seed)
         if key in seen:                          # many seeds make the same map
             continue
-        lay = Layout(f"#{seed}", number=seed) if numbers is not None else Layout(seed)
+        lay = (Layout(f"#{seed}", number=seed, version=version) if numbers is not None
+               else Layout(seed, version=version))
         if route:
             res = walk_route(lay, route[1], route[2], nasty_tiles(lay) if diabolical else None)
             sc = route_score(res, lay, diabolical) if res else None
@@ -1003,13 +1035,14 @@ def run_search(args):
                  else "numeric" if args.numeric else "random")
         start_at = first if args.all else random.getrandbits(64)
         jobs.append((args.route, args.to, args.avoid, style, n, top,
-                     start_at, args.min_tesla / 100, args.diabolical))
+                     start_at, args.min_tesla / 100, args.diabolical, args.version))
         first += n
         left -= n
     workers = min(workers, len(jobs)) or 1      # no point starting idle workers
 
     what = "every possible map" if args.all else "seeds"
-    print(f"Testing {args.tries:,} {what} on {workers} worker(s)...", file=sys.stderr)
+    print(f"Testing {args.tries:,} {what} for {VERSIONS[args.version]['name']} "
+          f"on {workers} worker(s)...", file=sys.stderr)
     best, done, start = [], 0, time.time()
     procs = []
     if workers == 1:
@@ -1092,6 +1125,9 @@ def main():
                           help="only try easy-to-remember word seeds like 'bigfrogpizza'")
     p_search.add_argument("--workers", type=int, default=os.cpu_count() or 1,
                           help="processes to run at once (default: all CPU cores)")
+    for sp in (p_show, p_search):
+        sp.add_argument("--version", type=int, choices=sorted(VERSIONS), default=DEFAULT_VERSION,
+                        help="game version: 2 = UER 2.2 Beta (default), 1 = UER 1.5.6")
     sub.add_parser("rooms", help="list named rooms")
     sub.add_parser("routes", help="list the route files in routes/")
     p_make = sub.add_parser("makeseed", help="typeable seeds for a map number, or other seeds "
@@ -1128,7 +1164,7 @@ def main():
                 print(f"  {name:<16} BROKEN: {e}")
         print(f"\nRoute files are in {ROUTES_DIR}. Copy one to make your own.")
     elif args.cmd == "show":
-        lay = Layout(args.seed)
+        lay = Layout(args.seed, version=args.version)
         if route:
             _, steps, never = route
             hl = [o for step in steps for o in step[1]]
@@ -1165,13 +1201,14 @@ def main():
                 print(f"  {seed:<16} {nasty}{abs(rooms)} rooms   {abs(back)} backtrack(s){tesla}"
                       f"   (map #{map_number(seed)})")
             if best:
-                flag = " --diabolical" if args.diabolical else ""
+                flag = (" --diabolical" if args.diabolical else "") + (
+                    f" --version {args.version}" if args.version != DEFAULT_VERSION else "")
                 print(f'\nSee the route with:  python seedfinder.py show "{best[0][1]}" --route "{route_arg}"{flag}')
             return
         print(f"Best seeds for: close to {', '.join(args.to)}"
               + (f"; far from {', '.join(args.avoid)}" if args.avoid else ""))
         for sc, seed in best:
-            lay = Layout(seed)
+            lay = Layout(seed, version=args.version)
             dist = lay.distances(lay.rooms["cont1_173"])
             parts = [f"{t}={dist[lay.find(t)]}" for t in args.to]
             parts += [f"{a}={dist.get(lay.find(a), '?')}" for a in args.avoid]
