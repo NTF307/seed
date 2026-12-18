@@ -156,7 +156,7 @@ class Layout:
         """Loading_Core.bb reseeds, then: I_005\\ChanceToSpawn = Rand(3), KEY2_SPAWNRATE = Rand(6).
         KEY2_SPAWNRATE picks the one room that gets the White Key (Map_Rooms_Core.bb)."""
         rng = BlitzRandom(self.number)
-        rng.rand(3)
+        self.scp005 = rng.rand(3)               # I_005\ChanceToSpawn
         self.key2 = rng.rand(6)
         room = WHITE_KEY_ROOMS[self.key2]
         self.white_key_room = room
@@ -478,6 +478,16 @@ def report(lay, targets):
         x, y = lay.rooms[name]
         tag = " <-" if any(t in name for t in targets) else ""
         print(f"  {dist.get((x, y), '?'):>3}  {name:<26} {ZONES[get_zone(y)]}{tag}")
+    print(f"\nSCP-005: {SCP005_SPOTS[lay.scp005]}")
+
+
+# I_005\ChanceToSpawn = Rand(3), rolled just before the White Key (Loading_Core.bb).
+SCP005_SPOTS = {
+    1: "in its chamber (cont1_005). Walking up to it springs SCP-106's trap: the floor drops "
+       "you into the pocket dimension's labyrinth (map: tools/pd_labyrinth_map.py).",
+    2: "crystallized, in SCP-409's chamber (cont2_409). No 106 trap; the doors of SCP-005's and SCP-409's chambers start open.",
+    3: "in room2_scientists (EZ). No 106 trap.",
+}
 
 
 def score(lay, targets, avoid):

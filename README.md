@@ -61,3 +61,18 @@ so the game can only make 2,097,151 different maps (many seeds share one map:
 one of them, so the result is the true best (or, with `--diabolical`, the true worst) for the
 route. It then works backwards from each winning map number to a seed you can type: a word
 seed if one exists (about 3 maps in 4), otherwise plain letters and digits.
+
+## SCP-005 and the pocket-dimension labyrinth
+
+`show` also tells you where SCP-005 is for the seed (in its chamber, crystallized in 409's
+chamber, or in room2_scientists). Only when it is in its own chamber does walking up to it spring
+SCP-106's trap, which drops you into a labyrinth inside the pocket dimension. The labyrinth is
+the same in every game; draw it with:
+
+```
+python3 tools/pd_labyrinth_map.py "PATH\TO\GAME" pd_labyrinth.png    # needs Pillow
+```
+
+You land on one of 4 random spots, SCP-106 starts at a fixed spot, 10 doors only open with
+SCP-005, and getting far enough from the centre (out of the corridor on the east side) sends you
+back to SCP-005's chamber.
