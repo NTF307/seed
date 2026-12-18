@@ -70,7 +70,7 @@ SCP-106's trap, which drops you into a labyrinth inside the pocket dimension. Th
 the same in every game; draw it with:
 
 ```
-python3 tools/pd_labyrinth_map.py --game "PATH\TO\GAME" --out lab.png --seed "LETITRIDE!"   # needs Pillow
+python3 tools/pd_labyrinth_map.py --game "PATH\TO\GAME" --out lab.png   # needs Pillow
 ```
 
 You land on one of 4 random spots, SCP-106 starts at a fixed spot, 10 doors only open with
