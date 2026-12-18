@@ -1,4 +1,4 @@
-# Seed finder for SCP: Containment Breach Ultimate Edition Reborn v2.2 Beta
+# Seed finder for SCP: Containment Breach Ultimate Edition Reborn (v2.2 Beta and v1.5.6)
 
 Predicts where the fixed rooms (SCP-914, keycard rooms, checkpoints, gates...) end up for
 a seed, and searches for seeds where a route is as short as possible. Python 3 only, no
@@ -70,9 +70,14 @@ SCP-106's trap, which drops you into a labyrinth inside the pocket dimension. Th
 the same in every game; draw it with:
 
 ```
-python3 tools/pd_labyrinth_map.py "PATH\TO\GAME" pd_labyrinth.png    # needs Pillow
+python3 tools/pd_labyrinth_map.py --game "PATH\TO\GAME" --out lab.png --seed "LETITRIDE!"   # needs Pillow
 ```
 
 You land on one of 4 random spots, SCP-106 starts at a fixed spot, 10 doors only open with
-SCP-005, and getting far enough from the centre (out of the corridor on the east side) sends you
-back to SCP-005's chamber.
+SCP-005, and the two openings in the outer wall (east and west) lead back to SCP-005's chamber.
+
+## Game versions
+
+`--version 2` (default) is UER 2.2 Beta, `--version 1` is UER 1.5.6. Works with `show` and
+`search`. In 1.5.6, SCP-513 (the sinkhole room) is in HCZ instead of LCZ, 939's room moves
+differently, and random LCZ hallways are tesla gates a bit more often (20% vs 19%).
